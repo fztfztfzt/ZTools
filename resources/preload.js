@@ -390,6 +390,24 @@ window.ztools = {
   showSaveDialog: (options) => electron.ipcRenderer.sendSync('show-save-dialog', options),
   // 显示文件打开对话框
   showOpenDialog: (options) => electron.ipcRenderer.sendSync('show-open-dialog', options),
+  // 显示原生右键菜单
+  showContextMenu: (menuItems) => electron.ipcRenderer.invoke('show-context-menu', menuItems),
+  // 监听右键菜单命令
+  onContextMenuCommand: (callback) => {
+    const handler = (_event, command) => callback(command)
+    electron.ipcRenderer.on('context-menu-command', handler)
+    return () => {
+      electron.ipcRenderer.removeListener('context-menu-command', handler)
+    }
+  },
+  // 固定到超级面板
+  pinToSuperPanel: async (command) =>
+    await electron.ipcRenderer.invoke('super-panel:pin-command', command),
+  // 从超级面板取消固定
+  unpinSuperPanelCommand: async (path, featureCode) =>
+    await electron.ipcRenderer.invoke('super-panel:unpin-command', path, featureCode),
+  // 获取超级面板固定列表
+  getSuperPanelPinned: async () => await electron.ipcRenderer.invoke('super-panel:get-pinned'),
   // 屏幕截图
   screenCapture: async (callback) => {
     const { image, bounds } = await electron.ipcRenderer.invoke('screen-capture')
@@ -872,6 +890,14 @@ window.ztools = {
       await electron.ipcRenderer.invoke('internal:update-super-panel-translate', enabled),
     getTranslationStatus: async () =>
       await electron.ipcRenderer.invoke('internal:get-translation-status'),
+
+    // 资源管理器右键菜单
+    getShellContextMenuStatus: async () =>
+      await electron.ipcRenderer.invoke('internal:get-shell-context-menu-status'),
+    registerShellContextMenu: async () =>
+      await electron.ipcRenderer.invoke('internal:register-shell-context-menu'),
+    unregisterShellContextMenu: async () =>
+      await electron.ipcRenderer.invoke('internal:unregister-shell-context-menu'),
 
     pinToSuperPanel: async (command) =>
       await electron.ipcRenderer.invoke('super-panel:pin-command', command),

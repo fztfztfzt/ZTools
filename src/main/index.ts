@@ -12,6 +12,7 @@ import { registerIconProtocolForSession, registerIconScheme } from './core/iconP
 import { loadInternalPlugins } from './core/internalPluginLoader'
 import { startInternalPluginServer } from './core/internalPluginServer'
 import pluginManager from './managers/pluginManager'
+import shellContextMenu from './core/shellContextMenu'
 import windowManager from './managers/windowManager'
 
 // Windows 平台需要设置 AppUserModelId 才能让单例锁正常工作
@@ -29,6 +30,12 @@ if (!gotTheLock) {
   app.quit()
 } else {
   app.on('second-instance', (_event, argv) => {
+    // Windows: 检查是否是 --pin-to-super-panel 命令
+    if (shellContextMenu.handlePinArgs(argv)) {
+      console.log('[Main] 第二实例处理固定到超级面板')
+      return
+    }
+
     // 当运行第二个实例时，焦点聚焦到这个实例
     windowManager.showWindow()
 
@@ -151,6 +158,11 @@ app.whenReady().then(async () => {
     } catch (error) {
       console.error('[Main] 读取自动启动插件配置失败:', error)
     }
+  }
+
+  // 处理启动时的 --pin-to-super-panel 参数
+  if (shellContextMenu.handlePinArgs(process.argv)) {
+    console.log('[Main] 启动时处理固定到超级面板')
   }
 
   // 处理文件关联打开：macOS pending 文件 / Windows 命令行参数

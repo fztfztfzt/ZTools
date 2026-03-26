@@ -2,6 +2,7 @@ import { createServer, IncomingMessage, ServerResponse, Server } from 'http'
 import { randomBytes } from 'crypto'
 import windowManager from '../managers/windowManager'
 import databaseAPI from '../api/shared/database'
+import shellContextMenu from './shellContextMenu'
 
 interface HttpServerConfig {
   enabled: boolean
@@ -207,6 +208,8 @@ class HttpServer {
         return this.handleHideWindow()
       case '/api/window/toggle':
         return this.handleToggleWindow()
+      case '/api/super-panel/pin':
+        return this.handlePinToSuperPanel(body)
       default:
         return { code: 404, message: `未知接口: ${url}` }
     }
@@ -258,6 +261,25 @@ class HttpServer {
       return {
         code: 500,
         message: error instanceof Error ? error.message : '切换窗口失败'
+      }
+    }
+  }
+
+  private handlePinToSuperPanel(body: Record<string, unknown>): ApiResponse {
+    try {
+      const filePath = typeof body.path === 'string' ? body.path : undefined
+      if (!filePath) {
+        return { code: 400, message: '缺少 path 参数' }
+      }
+      const result = shellContextMenu.pinFilePath(filePath)
+      if (result.success) {
+        return { code: 0, message: '操作成功' }
+      }
+      return { code: 500, message: result.error || '固定失败' }
+    } catch (error) {
+      return {
+        code: 500,
+        message: error instanceof Error ? error.message : '固定到超级面板失败'
       }
     }
   }

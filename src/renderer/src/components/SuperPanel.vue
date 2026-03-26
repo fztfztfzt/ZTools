@@ -2,8 +2,8 @@
   <div class="super-panel" @keydown="handleKeydown">
     <!-- 宫格模式：无剪贴板数据，显示固定指令 -->
     <template v-if="mode === 'pinned'">
-      <!-- 头部：头像 + 超级面板标题 -->
-      <div class="search-header pinned-header">
+      <!-- 头部：根级 vs 文件夹视图 -->
+      <div v-if="!currentOpenFolder" class="search-header pinned-header">
         <img
           :src="avatar"
           class="header-avatar clickable"
@@ -37,10 +37,26 @@
           </svg>
         </div>
       </div>
+      <!-- 文件夹视图头部 -->
+      <div v-else class="search-header pinned-header">
+        <div class="header-menu-btn" title="返回" @click="navigateBack">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M10 3L5 8l5 5"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </div>
+        <span class="header-text">{{ currentOpenFolder.name }}</span>
+        <div class="header-spacer" />
+      </div>
 
-      <!-- 固定列表：使用 Draggable 组件 -->
+      <!-- 根级固定列表：使用 Draggable 组件 -->
       <Draggable
-        v-if="pinnedCommands.length > 0"
+        v-if="!currentOpenFolder && pinnedCommands.length > 0"
         v-model="pinnedCommands"
         class="pinned-grid"
         :item-key="(item: any) => getItemKey(item)"
@@ -52,16 +68,18 @@
         chosen-class="chosen"
         @start="onDragStart"
         @end="onDragEnd"
+        @contextmenu.prevent.self="handleGridContextMenu"
       >
         <template #item="{ element: cmd, index }">
           <div
             class="grid-item"
             :data-item-key="getItemKey(cmd)"
             :class="{
-              selected: index === selectedIndex
+              selected: index === selectedIndex,
+              'folder-drop-target': isDragging && !dragItemIsFolder && isFolder(cmd) && dragTargetFolderKey === getItemKey(cmd)
             }"
             style="cursor: move"
-            @click="isFolder(cmd) ? openFolderPopup(cmd, index) : launch(cmd)"
+            @click="isFolder(cmd) ? navigateToFolder(cmd, index) : launch(cmd)"
             @mouseenter="!isDragging && (selectedIndex = index)"
             @contextmenu.prevent="handleContextMenu(cmd)"
           >
@@ -82,7 +100,19 @@
                   <div v-else class="folder-thumb-empty" />
                 </template>
               </div>
-              <span class="grid-name">{{ cmd.name }}</span>
+              <!-- 内联重命名 -->
+              <input
+                v-if="isRenamingFolder && renamingFolderIndex === index"
+                ref="folderNameInputRef"
+                v-model="folderNameInput"
+                class="folder-rename-input grid-rename-input"
+                maxlength="20"
+                @blur="confirmRenameFolder"
+                @keydown.enter="confirmRenameFolder"
+                @keydown.escape.stop="cancelRenameFolder"
+                @click.stop
+              />
+              <span v-else class="grid-name">{{ cmd.name }}</span>
             </template>
             <!-- 普通指令图标 -->
             <template v-else>
@@ -101,10 +131,55 @@
           </div>
         </template>
       </Draggable>
-      <!-- 空状态 -->
-      <div v-if="pinnedCommands.length === 0" class="empty-state">
+      <!-- 根级空状态 -->
+      <div
+        v-if="!currentOpenFolder && pinnedCommands.length === 0"
+        class="empty-state"
+        @contextmenu.prevent="handleGridContextMenu"
+      >
         <span class="empty-text">暂无固定项目</span>
       </div>
+
+      <!-- 文件夹内容视图 -->
+      <template v-if="currentOpenFolder">
+        <Draggable
+          v-if="currentOpenFolder.items.length > 0"
+          v-model="currentOpenFolder.items"
+          class="pinned-grid"
+          :item-key="(item: any) => getItemKey(item)"
+          :animation="200"
+          ghost-class="ghost"
+          chosen-class="chosen"
+          @end="savePinnedCommands"
+        >
+          <template #item="{ element: cmd, index: idx }">
+            <div
+              class="grid-item"
+              :class="{ selected: idx === selectedIndex }"
+              style="cursor: move"
+              @click="launchFromFolder(cmd)"
+              @mouseenter="selectedIndex = idx"
+              @contextmenu.prevent="handleFolderItemContextMenu(cmd, idx)"
+            >
+              <img
+                v-if="cmd.icon && !iconErrors.has(getItemKey(cmd))"
+                :src="cmd.icon"
+                class="grid-icon"
+                draggable="false"
+                @error="iconErrors.add(getItemKey(cmd))"
+              />
+              <div v-else class="grid-icon-placeholder">
+                {{ cmd.name.charAt(0).toUpperCase() }}
+              </div>
+              <span class="grid-name">{{ cmd.name }}</span>
+            </div>
+          </template>
+        </Draggable>
+        <!-- 文件夹空状态 -->
+        <div v-if="currentOpenFolder.items.length === 0" class="empty-state">
+          <span class="empty-text">拖拽项目到此文件夹</span>
+        </div>
+      </template>
     </template>
 
     <!-- 列表模式：有搜索结果 -->
@@ -166,6 +241,7 @@
           :class="{ selected: index === selectedIndex }"
           @click="launch(result)"
           @mouseenter="selectedIndex = index"
+          @contextmenu.prevent="handleSearchResultContextMenu(result)"
         >
           <img
             v-if="result.icon && !iconErrors.has(getItemKey(result))"
@@ -217,75 +293,6 @@
         </svg>
       </div>
     </div>
-
-    <!-- 文件夹弹窗 - 覆盖式 -->
-    <Transition name="slide-up">
-      <div v-if="showFolderPopup && currentFolder" class="folder-popup-overlay">
-        <div class="folder-popup-backdrop" @click="closeFolderPopup" />
-        <div class="folder-popup-panel">
-          <div class="folder-popup-header">
-            <span
-              v-if="!isRenamingFolder"
-              class="folder-popup-title clickable"
-              @click="startRenameFolder"
-            >
-              {{ currentFolder.name }}
-            </span>
-            <input
-              v-else
-              ref="folderNameInputRef"
-              v-model="folderNameInput"
-              class="folder-rename-input"
-              maxlength="20"
-              @blur="confirmRenameFolder"
-              @keydown.enter="confirmRenameFolder"
-              @keydown.escape.stop="cancelRenameFolder"
-            />
-            <div class="header-menu-btn" title="关闭" @click="closeFolderPopup">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                <path
-                  d="M3 3l8 8M11 3l-8 8"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </div>
-          </div>
-          <draggable
-            v-if="currentFolder"
-            v-model="currentFolder.items"
-            class="folder-popup-grid"
-            :item-key="(item: any) => getItemKey(item)"
-            :animation="200"
-            ghost-class="ghost"
-            chosen-class="chosen"
-            @end="savePinnedCommands"
-          >
-            <template #item="{ element: cmd, index: idx }">
-              <div
-                class="grid-item"
-                style="cursor: move"
-                @click="launchFromFolder(cmd)"
-                @contextmenu.prevent="handleFolderItemContextMenu(cmd, idx)"
-              >
-                <img
-                  v-if="cmd.icon && !iconErrors.has(getItemKey(cmd))"
-                  :src="cmd.icon"
-                  class="grid-icon"
-                  draggable="false"
-                  @error="iconErrors.add(getItemKey(cmd))"
-                />
-                <div v-else class="grid-icon-placeholder">
-                  {{ cmd.name.charAt(0).toUpperCase() }}
-                </div>
-                <span class="grid-name">{{ cmd.name }}</span>
-              </div>
-            </template>
-          </draggable>
-        </div>
-      </div>
-    </Transition>
 
     <!-- 窗口匹配底部滑出面板 -->
     <Transition name="slide-up">
@@ -414,10 +421,10 @@ const currentWindowInfo = ref<{ app?: string; title?: string } | null>(null)
 // 窗口匹配图标闪动
 const windowMatchBlink = ref(false)
 
-// 文件夹弹窗相关状态
-const showFolderPopup = ref(false)
-const currentFolder = ref<FolderItem | null>(null)
-const currentFolderIndex = ref(-1)
+// 文件夹导航相关状态
+const currentOpenFolder = ref<FolderItem | null>(null)
+const currentOpenFolderIndex = ref(-1)
+const renamingFolderIndex = ref(-1) // 根级视图中正在重命名的文件夹下标
 const isRenamingFolder = ref(false)
 const folderNameInput = ref('')
 const folderNameInputRef = ref<HTMLInputElement | null>(null)
@@ -427,6 +434,7 @@ const isDragging = ref(false)
 const dragItemKey = ref('') // 被拖拽项的 key（身份标识）
 const dragSnapshot = ref<GridItem[]>([])
 const dragItemIsFolder = ref(false) // 被拖拽项是否是文件夹
+const dragTargetFolderKey = ref('') // 拖拽悬停的目标文件夹 key
 
 // 同步翻译
 function syncTranslationForClipboardContent(content: ClipboardContent | null): void {
@@ -536,12 +544,39 @@ async function savePinnedCommands(): Promise<void> {
 }
 
 // 拖动排序结束后保存顺序
-async function onDragEnd(): Promise<void> {
+async function onDragEnd(evt: any): Promise<void> {
   isDragging.value = false
+  const wasDragFolder = dragItemIsFolder.value
+  const targetKey = dragTargetFolderKey.value
+  const sourceKey = dragItemKey.value
   dragItemKey.value = ''
   dragItemIsFolder.value = false
-  dragSnapshot.value = []
+  dragTargetFolderKey.value = ''
 
+  // 非文件夹项拖入文件夹
+  if (!wasDragFolder && targetKey) {
+    // 从快照恢复（因为 onDragMove 返回 false 阻止了排序，但列表可能已部分变动）
+    pinnedCommands.value = JSON.parse(JSON.stringify(dragSnapshot.value))
+    dragSnapshot.value = []
+
+    const folderIdx = pinnedCommands.value.findIndex(
+      (item) => isFolder(item) && getItemKey(item) === targetKey
+    )
+    const draggedIdx = pinnedCommands.value.findIndex(
+      (item) => getItemKey(item) === sourceKey
+    )
+    if (folderIdx >= 0 && draggedIdx >= 0) {
+      const folder = pinnedCommands.value[folderIdx]
+      if (isFolder(folder)) {
+        const draggedItem = pinnedCommands.value.splice(draggedIdx, 1)[0] as CommandItem
+        folder.items.push(draggedItem)
+        savePinnedCommands()
+        return
+      }
+    }
+  }
+
+  dragSnapshot.value = []
   savePinnedCommands()
 }
 
@@ -566,16 +601,6 @@ function moveOutOfFolder(folderIndex: number, itemIndex: number): void {
   const item = folder.items.splice(itemIndex, 1)[0]
   pinnedCommands.value.splice(folderIndex + 1, 0, item)
 
-  // 文件夹只剩 1 个指令时自动解散
-  if (folder.items.length <= 1) {
-    const lastItem = folder.items[0]
-    pinnedCommands.value.splice(folderIndex, 1, ...(lastItem ? [lastItem] : []))
-    closeFolderPopup()
-  } else if (showFolderPopup.value && currentFolder.value) {
-    // 更新弹窗中的文件夹引用
-    currentFolder.value = folder
-  }
-
   savePinnedCommands()
 }
 
@@ -585,15 +610,6 @@ function unpinFromFolder(folderIndex: number, itemIndex: number): void {
   if (!isFolder(folder)) return
 
   folder.items.splice(itemIndex, 1)
-
-  if (folder.items.length <= 1) {
-    const lastItem = folder.items[0]
-    pinnedCommands.value.splice(folderIndex, 1, ...(lastItem ? [lastItem] : []))
-    closeFolderPopup()
-  } else if (showFolderPopup.value && currentFolder.value) {
-    currentFolder.value = folder
-  }
-
   savePinnedCommands()
 }
 
@@ -615,14 +631,60 @@ function deleteFolder(folderIndex: number): void {
   savePinnedCommands()
 }
 
-// 右键菜单
+// 搜索结果右键菜单
+async function handleSearchResultContextMenu(cmd: CommandItem): Promise<void> {
+  const isPinned = pinnedCommands.value.some((item) => {
+    if (isFolder(item)) {
+      return item.items.some(
+        (i) => i.path === cmd.path && i.featureCode === cmd.featureCode && i.name === cmd.name
+      )
+    }
+    return item.path === cmd.path && item.featureCode === cmd.featureCode && item.name === cmd.name
+  })
+
+  const menuItems = isPinned
+    ? [
+        {
+          id: `unpin-super-panel:${JSON.stringify({ path: cmd.path, featureCode: cmd.featureCode })}`,
+          label: '从超级面板取消固定'
+        }
+      ]
+    : [
+        {
+          id: `pin-super-panel:${JSON.stringify({
+            name: cmd.name,
+            path: cmd.path,
+            icon: cmd.icon,
+            type: cmd.type,
+            featureCode: cmd.featureCode,
+            pluginName: cmd.pluginName,
+            pluginExplain: cmd.pluginExplain,
+            cmdType: cmd.cmdType
+          })}`,
+          label: '固定到超级面板'
+        }
+      ]
+  await window.ztools.showContextMenu(menuItems)
+}
+
+// 固定列表空白区域右键菜单
+async function handleGridContextMenu(): Promise<void> {
+  const menuItems = [{ id: 'create-new-folder', label: '新建文件夹' }]
+  await window.ztools.showContextMenu(menuItems)
+}
+
+// 固定列表右键菜单
 async function handleContextMenu(cmd: GridItem): Promise<void> {
   if (isFolder(cmd)) {
     const folderIndex = pinnedCommands.value.indexOf(cmd)
     const menuItems = [
-      { id: `rename-folder:${folderIndex}`, label: '重命名文件夹' },
-      { id: `ungroup-folder:${folderIndex}`, label: '解散文件夹' },
-      { id: `delete-folder:${folderIndex}`, label: '删除文件夹' }
+      { id: `rename-folder:${folderIndex}`, label: '重命名' },
+      ...(cmd.items.length > 0
+        ? [{ id: `ungroup-folder:${folderIndex}`, label: '解散文件夹' }]
+        : []),
+      { id: `delete-folder:${folderIndex}`, label: '删除文件夹' },
+      { type: 'separator' as const },
+      { id: 'create-new-folder', label: '新建文件夹' }
     ]
     await window.ztools.showContextMenu(menuItems)
   } else {
@@ -650,69 +712,102 @@ async function handleContextMenu(cmd: GridItem): Promise<void> {
       {
         id: `unpin:${JSON.stringify({ path: cmd.path, featureCode: cmd.featureCode })}`,
         label: '取消固定'
-      }
+      },
+      { type: 'separator' as const },
+      { id: 'create-new-folder', label: '新建文件夹' }
     ]
     await window.ztools.showContextMenu(menuItems)
   }
 }
 
-// ========== 文件夹弹窗 ==========
-function openFolderPopup(folder: FolderItem, index: number): void {
-  currentFolder.value = folder
-  currentFolderIndex.value = index
-  showFolderPopup.value = true
+// ========== 文件夹导航 ==========
+function navigateToFolder(folder: FolderItem, index: number): void {
+  currentOpenFolder.value = folder
+  currentOpenFolderIndex.value = index
   isRenamingFolder.value = false
+  renamingFolderIndex.value = -1
+  selectedIndex.value = 0
 }
 
-function closeFolderPopup(): void {
-  showFolderPopup.value = false
-  currentFolder.value = null
-  currentFolderIndex.value = -1
+function navigateBack(): void {
+  currentOpenFolder.value = null
+  currentOpenFolderIndex.value = -1
   isRenamingFolder.value = false
+  selectedIndex.value = 0
 }
 
 function launchFromFolder(cmd: CommandItem): void {
-  closeFolderPopup()
+  navigateBack()
   launch(cmd)
 }
 
-// ========== 文件夹重命名 ==========
-function startRenameFolder(): void {
-  if (!currentFolder.value) return
+// ========== 新建文件夹 ==========
+function createNewFolder(): void {
+  const folder: FolderItem = {
+    isFolder: true,
+    id: generateFolderId(),
+    name: '新建文件夹',
+    items: []
+  }
+  pinnedCommands.value.push(folder)
+  savePinnedCommands()
+  // 新建后自动进入重命名
+  const newIndex = pinnedCommands.value.length - 1
+  renamingFolderIndex.value = newIndex
   isRenamingFolder.value = true
-  folderNameInput.value = currentFolder.value.name
-  setTimeout(() => {
+  folderNameInput.value = folder.name
+  nextTick(() => {
     folderNameInputRef.value?.focus()
     folderNameInputRef.value?.select()
-  }, 200)
+  })
+}
+
+// ========== 文件夹重命名 ==========
+function startRenameFolderAtIndex(folderIndex: number): void {
+  const folder = pinnedCommands.value[folderIndex]
+  if (!folder || !isFolder(folder)) return
+  renamingFolderIndex.value = folderIndex
+  isRenamingFolder.value = true
+  folderNameInput.value = folder.name
+  nextTick(() => {
+    folderNameInputRef.value?.focus()
+    folderNameInputRef.value?.select()
+  })
 }
 
 function confirmRenameFolder(): void {
-  if (!currentFolder.value || !isRenamingFolder.value) return
+  if (!isRenamingFolder.value || renamingFolderIndex.value < 0) return
+  const folder = pinnedCommands.value[renamingFolderIndex.value]
+  if (!folder || !isFolder(folder)) {
+    cancelRenameFolder()
+    return
+  }
   const newName = folderNameInput.value.trim()
-  if (newName && newName !== currentFolder.value.name) {
-    currentFolder.value.name = newName
+  if (newName && newName !== folder.name) {
+    folder.name = newName
     savePinnedCommands()
   }
   isRenamingFolder.value = false
+  renamingFolderIndex.value = -1
 }
 
 function cancelRenameFolder(): void {
   isRenamingFolder.value = false
+  renamingFolderIndex.value = -1
 }
 
-// ========== 文件夹弹窗内右键菜单 ==========
+// ========== 文件夹内右键菜单 ==========
 async function handleFolderItemContextMenu(
   _cmd: CommandItem,
   indexInFolder: number
 ): Promise<void> {
   const menuItems = [
     {
-      id: `move-out:${currentFolderIndex.value}:${indexInFolder}`,
+      id: `move-out:${currentOpenFolderIndex.value}:${indexInFolder}`,
       label: '移出文件夹'
     },
     {
-      id: `unpin-from-folder:${currentFolderIndex.value}:${indexInFolder}`,
+      id: `unpin-from-folder:${currentOpenFolderIndex.value}:${indexInFolder}`,
       label: '取消固定'
     }
   ]
@@ -725,14 +820,35 @@ function onDragStart(evt: any): void {
   const item = pinnedCommands.value[idx]
   dragItemKey.value = item ? getItemKey(item) : ''
   dragItemIsFolder.value = item ? isFolder(item) : false
+  dragTargetFolderKey.value = ''
   dragSnapshot.value = JSON.parse(JSON.stringify(pinnedCommands.value))
 }
 
 /**
  * vuedraggable 的 move 回调。
+ * 禁止文件夹拖入文件夹。
  */
-function onDragMove(): boolean | void {
-  if (!isDragging.value || dragItemIsFolder.value) return
+function onDragMove(evt: any): boolean | void {
+  if (!isDragging.value) return
+  const relatedEl = evt.related as HTMLElement
+  const relatedKey = relatedEl?.getAttribute('data-item-key') || ''
+
+  // 文件夹不能拖入另一个文件夹
+  if (dragItemIsFolder.value) {
+    if (relatedKey.startsWith('folder-')) {
+      return false
+    }
+    return
+  }
+
+  // 非文件夹项悬停到文件夹上时，阻止排序交换，记录目标文件夹
+  if (relatedKey.startsWith('folder-')) {
+    dragTargetFolderKey.value = relatedKey
+    return false
+  }
+
+  // 悬停在非文件夹项上，清除目标
+  dragTargetFolderKey.value = ''
 }
 
 // 返回固定列表
@@ -784,7 +900,10 @@ function getItemKey(item: GridItem): string {
 
 // 获取当前显示的列表
 function getCurrentList(): (GridItem | CommandItem)[] {
-  return mode.value === 'pinned' ? pinnedCommands.value : searchResults.value
+  if (mode.value === 'pinned') {
+    return currentOpenFolder.value ? currentOpenFolder.value.items : pinnedCommands.value
+  }
+  return searchResults.value
 }
 
 // 启动指令（携带剪贴板内容和窗口信息）
@@ -807,8 +926,10 @@ async function launch(cmd: CommandItem): Promise<void> {
 
 // 键盘导航
 function handleKeydown(event: KeyboardEvent): void {
+  // 重命名中不处理导航键
+  if (isRenamingFolder.value) return
+
   const list = getCurrentList()
-  if (list.length === 0) return
 
   if (mode.value === 'pinned') {
     // 宫格模式：3 列布局，支持上下左右
@@ -843,16 +964,21 @@ function handleKeydown(event: KeyboardEvent): void {
         {
           const item = list[selectedIndex.value]
           if (item && isFolder(item)) {
-            openFolderPopup(item, selectedIndex.value)
+            const realIndex = pinnedCommands.value.indexOf(item)
+            navigateToFolder(item, realIndex)
           } else if (item) {
-            launch(item as CommandItem)
+            if (currentOpenFolder.value) {
+              launchFromFolder(item as CommandItem)
+            } else {
+              launch(item as CommandItem)
+            }
           }
         }
         break
       case 'Escape':
         event.preventDefault()
-        if (showFolderPopup.value) {
-          closeFolderPopup()
+        if (currentOpenFolder.value) {
+          navigateBack()
         } else {
           window.close()
         }
@@ -881,11 +1007,7 @@ function handleKeydown(event: KeyboardEvent): void {
         break
       case 'Escape':
         event.preventDefault()
-        if (showFolderPopup.value) {
-          closeFolderPopup()
-        } else {
-          window.close()
-        }
+        window.close()
         break
     }
   }
@@ -931,10 +1053,14 @@ onMounted(() => {
     if (data.windowInfo) {
       currentWindowInfo.value = data.windowInfo
     }
-    // 收到新数据时关闭窗口匹配面板、重置闪动状态
+    // 收到新数据时关闭窗口匹配面板、重置闪动状态、重置文件夹导航
     showWindowMatch.value = false
     windowMatchBlink.value = false
     windowMatchResults.value = []
+    currentOpenFolder.value = null
+    currentOpenFolderIndex.value = -1
+    isRenamingFolder.value = false
+    renamingFolderIndex.value = -1
 
     // 自动发起窗口匹配搜索（用于判断是否需要闪动图标）
     if (data.windowInfo) {
@@ -1077,11 +1203,7 @@ onMounted(() => {
       }
     } else if (command.startsWith('rename-folder:')) {
       const folderIndex = parseInt(command.replace('rename-folder:', ''))
-      const folder = pinnedCommands.value[folderIndex]
-      if (folder && isFolder(folder)) {
-        openFolderPopup(folder, folderIndex)
-        nextTick(() => startRenameFolder())
-      }
+      startRenameFolderAtIndex(folderIndex)
     } else if (command.startsWith('ungroup-folder:')) {
       const folderIndex = parseInt(command.replace('ungroup-folder:', ''))
       ungroupFolder(folderIndex)
@@ -1112,6 +1234,22 @@ onMounted(() => {
           addToFolder(folderIdx, itemIdx)
         }
       }
+    } else if (command.startsWith('pin-super-panel:')) {
+      const jsonStr = command.replace('pin-super-panel:', '')
+      try {
+        const cmd = JSON.parse(jsonStr)
+        await window.ztools.pinToSuperPanel(cmd)
+      } catch (error) {
+        console.error('[SuperPanel] 固定到超级面板失败:', error)
+      }
+    } else if (command.startsWith('unpin-super-panel:')) {
+      const jsonStr = command.replace('unpin-super-panel:', '')
+      try {
+        const { path, featureCode } = JSON.parse(jsonStr)
+        await window.ztools.unpinSuperPanelCommand(path, featureCode)
+      } catch (error) {
+        console.error('[SuperPanel] 取消固定失败:', error)
+      }
     } else if (command.startsWith('new-folder-with:')) {
       const itemIdx = parseInt(command.replace('new-folder-with:', ''))
       if (itemIdx >= 0 && itemIdx < pinnedCommands.value.length) {
@@ -1125,11 +1263,12 @@ onMounted(() => {
           }
           pinnedCommands.value.splice(itemIdx, 1, folder)
           savePinnedCommands()
-          // 自动触发展开改名
-          openFolderPopup(folder, itemIdx)
-          nextTick(() => startRenameFolder())
+          // 自动触发重命名
+          startRenameFolderAtIndex(itemIdx)
         }
       }
+    } else if (command === 'create-new-folder') {
+      createNewFolder()
     }
   })
 
@@ -1622,65 +1761,15 @@ onUnmounted(() => {
 }
 
 /* ========== 拖拽合并预览 ========== */
-/* ========== 文件夹弹窗 ========== */
-.folder-popup-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  overflow: hidden;
+.folder-drop-target {
+  transform: scale(1.08);
+  outline: 2px solid var(--primary-color, #0284c7);
+  outline-offset: -2px;
   border-radius: 10px;
+  transition: transform 0.15s, outline 0.15s;
 }
 
-.folder-popup-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.2);
-}
-
-.folder-popup-panel {
-  position: relative;
-  z-index: 1;
-  background: #f4f4f4;
-  border-top: 1px solid var(--divider-color);
-  border-radius: 12px 12px 0 0;
-  max-height: 75%;
-  display: flex;
-  flex-direction: column;
-  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.1);
-}
-
-@media (prefers-color-scheme: dark) {
-  .folder-popup-panel {
-    background: #303133;
-  }
-}
-
-.folder-popup-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--divider-color);
-  flex-shrink: 0;
-}
-
-.folder-popup-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-color);
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 4px;
-  transition: background 0.15s;
-}
-
-.folder-popup-title:hover {
-  background: var(--hover-bg);
-}
-
+/* ========== 根级内联重命名 ========== */
 .folder-rename-input {
   font-size: 13px;
   font-weight: 600;
@@ -1690,29 +1779,16 @@ onUnmounted(() => {
   border-radius: 4px;
   padding: 2px 6px;
   outline: none;
-  flex: 1;
-  max-width: 160px;
 }
 
-.folder-popup-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 2px;
-  padding: 8px;
-  overflow-y: auto;
-  flex: 1;
-  min-height: 0;
-}
-
-/* 文件夹弹窗共用 slide-up 过渡动画 */
-.slide-up-enter-active .folder-popup-panel,
-.slide-up-leave-active .folder-popup-panel {
-  transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.slide-up-enter-from .folder-popup-panel,
-.slide-up-leave-to .folder-popup-panel {
-  transform: translateY(100%);
+.grid-rename-input {
+  font-size: 11px;
+  text-align: center;
+  width: calc(100% - 4px);
+  max-width: none;
+  padding: 1px 4px;
+  margin: 0 2px;
+  pointer-events: auto;
 }
 
 /* ========== 窗口匹配图标闪动 ========== */

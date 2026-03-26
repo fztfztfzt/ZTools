@@ -19,6 +19,7 @@ import windowAPI from '../renderer/window.js'
 import pluginToolsAPI from './tools'
 import databaseAPI from '../shared/database'
 import updaterAPI from '../updater.js'
+import shellContextMenu from '../../core/shellContextMenu.js'
 
 /**
  * 权限错误类
@@ -745,6 +746,28 @@ export class InternalPluginAPI {
         throw new PermissionDeniedError('internal:get-translation-status')
       }
       return translationManager.getStatus()
+    })
+
+    // ==================== 资源管理器右键菜单 API ====================
+    ipcMain.handle('internal:get-shell-context-menu-status', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:get-shell-context-menu-status')
+      }
+      return { enabled: shellContextMenu.isRegistered() }
+    })
+
+    ipcMain.handle('internal:register-shell-context-menu', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:register-shell-context-menu')
+      }
+      return shellContextMenu.register()
+    })
+
+    ipcMain.handle('internal:unregister-shell-context-menu', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:unregister-shell-context-menu')
+      }
+      return shellContextMenu.unregister()
     })
 
     // ==================== 图片分析 API ====================

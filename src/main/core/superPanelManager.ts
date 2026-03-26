@@ -685,22 +685,13 @@ class SuperPanelManager {
           })
           .filter((cmd: any) => {
             if (cmd.isFolder) {
-              // 文件夹为空则移除，只剩1个则展开
-              return cmd.items.length > 0
+              return true
             }
             if (featureCode) {
               return !(cmd.path === path && cmd.featureCode === featureCode)
             }
             return cmd.path !== path
           })
-
-        // 文件夹只剩1个指令时自动解散
-        pinnedCommands = pinnedCommands.flatMap((cmd: any) => {
-          if (cmd.isFolder && cmd.items.length === 1) {
-            return cmd.items
-          }
-          return [cmd]
-        })
 
         console.log('[SuperPanel] 更新后的固定列表:', pinnedCommands.length, '项')
         databaseAPI.dbPut('super-panel-pinned', pinnedCommands)
