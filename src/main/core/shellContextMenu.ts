@@ -4,7 +4,11 @@ import path from 'path'
 import databaseAPI from '../api/shared/database.js'
 
 const DB_KEY = 'settings-shell-context-menu'
-const REG_KEY = 'HKCU\\Software\\Classes\\*\\shell\\ZToolsPinToSuperPanel'
+// * 匹配所有文件类型，Directory 匹配文件夹
+const REG_KEYS = [
+  'HKCU\\Software\\Classes\\*\\shell\\ZToolsPinToSuperPanel',
+  'HKCU\\Software\\Classes\\Directory\\shell\\ZToolsPinToSuperPanel'
+]
 
 class ShellContextMenu {
   public isRegistered(): boolean {
@@ -14,6 +18,22 @@ class ShellContextMenu {
     } catch {
       return false
     }
+  }
+
+  /**
+   * 为指定注册表路径注册右键菜单项
+   */
+  private registerKey(regKey: string, exePath: string, commandValue: string): void {
+    execSync(`reg add "${regKey}" /ve /d "固定到 ZTools 超级面板" /f`, {
+      windowsHide: true
+    })
+    execSync(
+      `reg add "${regKey}" /v "Icon" /d "${exePath.replace(/\\/g, '\\\\')}" /f`,
+      { windowsHide: true }
+    )
+    execSync(`reg add "${regKey}\\command" /ve /d "${commandValue}" /f`, {
+      windowsHide: true
+    })
   }
 
   /**
@@ -27,19 +47,7 @@ class ShellContextMenu {
     try {
       const exePath = process.execPath
 
-      // 创建主键 + 显示文本和图标
-      execSync( 
-        `reg add "${REG_KEY}" /ve /d "固定到 ZTools 超级面板" /f`,
-        { windowsHide: true }
-      )
-      execSync(
-        `reg add "${REG_KEY}" /v "Icon" /d "${exePath.replace(/\\/g, '\\\\')}" /f`,
-        { windowsHide: true }
-      )
-
-      // 创建 command 子键，传递文件路径作为参数
       // 使用 --pin-to-super-panel="%1" 格式，避免文件路径被 Electron 当作入口脚本加载
-      const commandKey = `${REG_KEY}\\command`
       let commandValue: string
       if (app.isPackaged) {
         commandValue = `"${exePath}" "--pin-to-super-panel=%1"`
@@ -48,10 +56,10 @@ class ShellContextMenu {
         const appDir = app.getAppPath()
         commandValue = `"${exePath}" "${appDir}" "--pin-to-super-panel=%1"`
       }
-      execSync(
-        `reg add "${commandKey}" /ve /d "${commandValue}" /f`,
-        { windowsHide: true }
-      )
+
+      for (const regKey of REG_KEYS) {
+        this.registerKey(regKey, exePath, commandValue)
+      }
 
       databaseAPI.dbPut(DB_KEY, { enabled: true })
       console.log('[ShellContextMenu] 已注册资源管理器右键菜单')
@@ -74,7 +82,13 @@ class ShellContextMenu {
     }
 
     try {
-      execSync(`reg delete "${REG_KEY}" /f`, { windowsHide: true })
+      for (const regKey of REG_KEYS) {
+        try {
+          execSync(`reg delete "${regKey}" /f`, { windowsHide: true })
+        } catch {
+          // 键不存在时忽略
+        }
+      }
       databaseAPI.dbPut(DB_KEY, { enabled: false })
       console.log('[ShellContextMenu] 已取消注册资源管理器右键菜单')
       return { success: true }

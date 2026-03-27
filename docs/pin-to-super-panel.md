@@ -125,19 +125,25 @@ getSuperPanelPinned(): Promise<Array<{ name: string; path: string; ... }>>
 
 ### 1. 新增核心模块（`src/main/core/shellContextMenu.ts`）
 
-通过 Windows 注册表实现资源管理器文件右键菜单集成：
+通过 Windows 注册表实现资源管理器文件和文件夹右键菜单集成：
 
 ```
-注册表路径：HKCU\Software\Classes\*\shell\ZToolsPinToSuperPanel
+# 文件右键菜单（* 只匹配文件，不匹配文件夹）
+HKCU\Software\Classes\*\shell\ZToolsPinToSuperPanel
+
+# 文件夹右键菜单
+HKCU\Software\Classes\Directory\shell\ZToolsPinToSuperPanel
 ```
+
+> **注意：** Windows 注册表中 `*` 仅匹配文件类型，文件夹需单独在 `Directory\shell\` 下注册。
 
 **类方法：**
 
 | 方法 | 说明 |
 |------|------|
 | `isRegistered()` | 从 LMDB 读取是否已注册 |
-| `register()` | 写入注册表键（含图标和命令），命令格式区分打包/开发模式 |
-| `unregister()` | 删除注册表键 |
+| `register()` | 同时写入文件和文件夹两个注册表键（含图标和命令），命令格式区分打包/开发模式 |
+| `unregister()` | 同时删除文件和文件夹两个注册表键 |
 | `handlePinArgs(argv)` | 解析 `--pin-to-super-panel=<filepath>` 或 `--pin-to-super-panel <filepath>` 参数 |
 | `pinFilePath(filePath)` | 将文件路径写入 LMDB `super-panel-pinned` 列表 |
 
@@ -276,7 +282,7 @@ async function handleShellContextMenuChange(): Promise<void> {
 
 | 文件 | 类型 | 说明 |
 |------|------|------|
-| `src/main/core/shellContextMenu.ts` | 新增 | 注册表右键菜单核心模块 |
+| `src/main/core/shellContextMenu.ts` | 新增/修改 | 注册表右键菜单核心模块（同时注册文件和文件夹菜单） |
 | `src/main/index.ts` | 修改 | 处理 `--pin-to-super-panel` 启动参数 |
 | `src/main/core/httpServer.ts` | 修改 | 新增 `/api/super-panel/pin` 路由 |
 | `src/main/api/plugin/internal.ts` | 修改 | 新增 3 个 shell context menu IPC handler |
