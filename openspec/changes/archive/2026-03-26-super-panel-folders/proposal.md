@@ -14,9 +14,11 @@
 ## Capabilities
 
 ### New Capabilities
+
 - `super-panel-folder-management`: 超级面板文件夹的创建、重命名、拖入/拖出、删除、打开/返回导航等完整文件夹管理能力
 
 ### Modified Capabilities
+
 <!-- 无已有 spec 需要修改 -->
 
 ## Impact

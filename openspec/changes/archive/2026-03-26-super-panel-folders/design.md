@@ -8,6 +8,7 @@
 - **缺少导航能力** — 进入文件夹后无法通过视觉明确的方式返回上层
 
 相关源码：
+
 - `src/renderer/src/components/SuperPanel.vue` — 前端组件（含已有 folder popup 逻辑）
 - `src/main/core/superPanelManager.ts` — 主进程管理器
 - 数据存储于 LMDB key `super-panel-pinned`，类型为 `(CommandItem | FolderItem)[]`
@@ -15,6 +16,7 @@
 ## Goals / Non-Goals
 
 **Goals:**
+
 - 用户可主动新建空文件夹并命名
 - 文件夹支持通过右键菜单或双击重命名（内联编辑）
 - 支持将固定项（文件/应用/插件指令/文件夹）拖入已有文件夹
@@ -23,6 +25,7 @@
 - 保持与现有数据格式的向后兼容
 
 **Non-Goals:**
+
 - 不支持多层嵌套文件夹（仅支持一级文件夹，与现有 `FolderItem.items: CommandItem[]` 结构一致）
 - 不改变超级面板的触发方式或搜索模式
 - 不修改固定到超级面板的外部接口（Explorer 右键菜单、HTTP API 等）

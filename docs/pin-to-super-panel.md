@@ -18,7 +18,7 @@
   v-for="(result, index) in searchResults"
   ...
   @contextmenu.prevent="handleSearchResultContextMenu(result)"
->
+></div>
 ```
 
 ### 2. 脚本：右键菜单处理函数
@@ -139,13 +139,13 @@ HKCU\Software\Classes\Directory\shell\ZToolsPinToSuperPanel
 
 **类方法：**
 
-| 方法 | 说明 |
-|------|------|
-| `isRegistered()` | 从 LMDB 读取是否已注册 |
-| `register()` | 同时写入文件和文件夹两个注册表键（含图标和命令），命令格式区分打包/开发模式 |
-| `unregister()` | 同时删除文件和文件夹两个注册表键 |
-| `handlePinArgs(argv)` | 解析 `--pin-to-super-panel=<filepath>` 或 `--pin-to-super-panel <filepath>` 参数 |
-| `pinFilePath(filePath)` | 将文件路径写入 LMDB `super-panel-pinned` 列表 |
+| 方法                    | 说明                                                                             |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `isRegistered()`        | 从 LMDB 读取是否已注册                                                           |
+| `register()`            | 同时写入文件和文件夹两个注册表键（含图标和命令），命令格式区分打包/开发模式      |
+| `unregister()`          | 同时删除文件和文件夹两个注册表键                                                 |
+| `handlePinArgs(argv)`   | 解析 `--pin-to-super-panel=<filepath>` 或 `--pin-to-super-panel <filepath>` 参数 |
+| `pinFilePath(filePath)` | 将文件路径写入 LMDB `super-panel-pinned` 列表                                    |
 
 **注册表命令格式：**
 
@@ -268,8 +268,11 @@ async function handleShellContextMenuChange(): Promise<void> {
   </div>
   <div class="setting-control">
     <label class="toggle">
-      <input v-model="shellContextMenuEnabled" type="checkbox"
-             @change="handleShellContextMenuChange" />
+      <input
+        v-model="shellContextMenuEnabled"
+        type="checkbox"
+        @change="handleShellContextMenuChange"
+      />
       <span class="toggle-slider"></span>
     </label>
   </div>
@@ -280,14 +283,14 @@ async function handleShellContextMenuChange(): Promise<void> {
 
 ## 改动文件汇总
 
-| 文件 | 类型 | 说明 |
-|------|------|------|
-| `src/main/core/shellContextMenu.ts` | 新增/修改 | 注册表右键菜单核心模块（同时注册文件和文件夹菜单） |
-| `src/main/index.ts` | 修改 | 处理 `--pin-to-super-panel` 启动参数 |
-| `src/main/core/httpServer.ts` | 修改 | 新增 `/api/super-panel/pin` 路由 |
-| `src/main/api/plugin/internal.ts` | 修改 | 新增 3 个 shell context menu IPC handler |
-| `resources/preload.js` | 修改 | 暴露 8 个新 API（5 个插件 + 3 个内置） |
-| `ztools-api-types/ztools.api.d.ts` | 修改 | 新增插件 API 类型声明 |
-| `src/renderer/src/components/SuperPanel.vue` | 修改 | 搜索结果右键菜单支持固定/取消固定 |
-| `internal-plugins/setting/.../GeneralSetting.vue` | 修改 | 新增「资源管理器右键菜单」开关 |
-| `%AppData%\ztools\plugins\everything\index.js` | 修改 | 注入「固定到超级面板」菜单项 |
+| 文件                                              | 类型      | 说明                                               |
+| ------------------------------------------------- | --------- | -------------------------------------------------- |
+| `src/main/core/shellContextMenu.ts`               | 新增/修改 | 注册表右键菜单核心模块（同时注册文件和文件夹菜单） |
+| `src/main/index.ts`                               | 修改      | 处理 `--pin-to-super-panel` 启动参数               |
+| `src/main/core/httpServer.ts`                     | 修改      | 新增 `/api/super-panel/pin` 路由                   |
+| `src/main/api/plugin/internal.ts`                 | 修改      | 新增 3 个 shell context menu IPC handler           |
+| `resources/preload.js`                            | 修改      | 暴露 8 个新 API（5 个插件 + 3 个内置）             |
+| `ztools-api-types/ztools.api.d.ts`                | 修改      | 新增插件 API 类型声明                              |
+| `src/renderer/src/components/SuperPanel.vue`      | 修改      | 搜索结果右键菜单支持固定/取消固定                  |
+| `internal-plugins/setting/.../GeneralSetting.vue` | 修改      | 新增「资源管理器右键菜单」开关                     |
+| `%AppData%\ztools\plugins\everything\index.js`    | 修改      | 注入「固定到超级面板」菜单项                       |

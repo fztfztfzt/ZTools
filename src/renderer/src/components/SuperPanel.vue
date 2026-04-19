@@ -340,75 +340,6 @@
       </div>
     </div>
 
-    <!-- 文件夹弹窗 - 覆盖式 -->
-    <Transition name="slide-up">
-      <div v-if="showFolderPopup && currentFolder" class="folder-popup-overlay">
-        <div class="folder-popup-backdrop" @click="closeFolderPopup" />
-        <div class="folder-popup-panel">
-          <div class="folder-popup-header">
-            <span
-              v-if="!isRenamingFolder"
-              class="folder-popup-title clickable"
-              @click="startRenameFolder"
-            >
-              {{ currentFolder.name }}
-            </span>
-            <input
-              v-else
-              ref="folderNameInputRef"
-              v-model="folderNameInput"
-              class="folder-rename-input"
-              maxlength="20"
-              @blur="confirmRenameFolder"
-              @keydown.enter="confirmRenameFolder"
-              @keydown.escape.stop="cancelRenameFolder"
-            />
-            <div class="header-menu-btn" title="关闭" @click="closeFolderPopup">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                <path
-                  d="M3 3l8 8M11 3l-8 8"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </div>
-          </div>
-          <draggable
-            v-if="currentFolder"
-            v-model="currentFolder.items"
-            class="folder-popup-grid"
-            :item-key="(item: any) => getItemKey(item)"
-            :animation="200"
-            ghost-class="ghost"
-            chosen-class="chosen"
-            @end="savePinnedCommands"
-          >
-            <template #item="{ element: cmd, index: idx }">
-              <div
-                class="grid-item"
-                style="cursor: move"
-                @click="launchFromFolder(cmd)"
-                @contextmenu.prevent="handleFolderItemContextMenu(cmd, idx)"
-              >
-                <img
-                  v-if="cmd.icon && !iconErrors.has(getItemKey(cmd))"
-                  :src="cmd.icon"
-                  class="grid-icon"
-                  draggable="false"
-                  @error="iconErrors.add(getItemKey(cmd))"
-                />
-                <div v-else class="grid-icon-placeholder">
-                  {{ cmd.name.charAt(0).toUpperCase() }}
-                </div>
-                <span class="grid-name">{{ cmd.name }}</span>
-              </div>
-            </template>
-          </draggable>
-        </div>
-      </div>
-    </Transition>
-
     <!-- 窗口匹配底部滑出面板 -->
     <Transition name="slide-up">
       <div v-if="showWindowMatch" class="window-match-overlay">
@@ -659,7 +590,7 @@ async function savePinnedCommands(): Promise<void> {
 }
 
 // 拖动排序结束后保存顺序
-async function onDragEnd(evt: any): Promise<void> {
+async function onDragEnd(): Promise<void> {
   isDragging.value = false
   const wasDragFolder = dragItemIsFolder.value
   const targetKey = dragTargetFolderKey.value

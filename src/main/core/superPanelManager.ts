@@ -532,14 +532,10 @@ class SuperPanelManager {
           (item: any) => !(item?.type === 'plugin' && disabledPluginPaths.has(item.path))
         )
 
-        if (visibleItems.length === 1) {
-          visibleCommands.push(visibleItems[0])
-        } else if (visibleItems.length > 1) {
-          visibleCommands.push({
-            ...command,
-            items: visibleItems
-          })
-        }
+        visibleCommands.push({
+          ...command,
+          items: visibleItems
+        })
         continue
       }
 

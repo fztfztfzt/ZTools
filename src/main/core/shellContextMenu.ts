@@ -27,10 +27,9 @@ class ShellContextMenu {
     execSync(`reg add "${regKey}" /ve /d "固定到 ZTools 超级面板" /f`, {
       windowsHide: true
     })
-    execSync(
-      `reg add "${regKey}" /v "Icon" /d "${exePath.replace(/\\/g, '\\\\')}" /f`,
-      { windowsHide: true }
-    )
+    execSync(`reg add "${regKey}" /v "Icon" /d "${exePath.replace(/\\/g, '\\\\')}" /f`, {
+      windowsHide: true
+    })
     execSync(`reg add "${regKey}\\command" /ve /d "${commandValue}" /f`, {
       windowsHide: true
     })
