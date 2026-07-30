@@ -55,8 +55,15 @@ export function useSearchResults(props: {
 } {
   const commandDataStore = useCommandDataStore()
   const windowStore = useWindowStore()
-  const { search, searchInCommands, searchImageCommands, searchTextCommands, searchFileCommands } =
-    commandDataStore
+  const {
+    search,
+    searchInCommands,
+    searchImageCommands,
+    searchTextCommands,
+    searchFileCommands,
+    matchesWindowCommand,
+    sortRecommendations
+  } = commandDataStore
 
   // 使用统计缓存（key: "path:featureCode", value: useCount）
   const usageStatsMap = ref<Map<string, number>>(new Map())
@@ -84,6 +91,15 @@ export function useSearchResults(props: {
     },
     { immediate: true }
   )
+
+  function filterUnavailableWindowCommands<
+    T extends { cmdType?: string; matchCmd?: { type?: string } }
+  >(results: T[]): T[] {
+    return results.filter((cmd) => {
+      const cmdType = cmd.cmdType || cmd.matchCmd?.type
+      return cmdType !== 'window' || matchesWindowCommand(cmd as any, windowStore.currentWindow)
+    })
+  }
 
   // 统一的搜索结果（只执行一次搜索）
   const unifiedSearchResult = computed(() => {
@@ -134,7 +150,7 @@ export function useSearchResults(props: {
       return []
     }
 
-    return unifiedSearchResult.value.bestMatches
+    return filterUnavailableWindowCommands(unifiedSearchResult.value.bestMatches)
   })
 
   // 最佳匹配（匹配指令：regex/img/files 类型）
@@ -225,8 +241,8 @@ export function useSearchResults(props: {
 
     // 去重：同一个 feature 只保留第一个匹配的 cmd
     const deduplicated = deduplicateResults(overTypeResults)
-    // 按使用频率排序
-    return sortByUsage(deduplicated, usageStatsMap.value)
+    // 先保留原有使用频率排序，再应用用户独立设置的推荐置顶顺序。
+    return sortRecommendations(sortByUsage(deduplicated, usageStatsMap.value))
   })
 
   // 列表模式：合并所有搜索结果，按匹配分数排序

@@ -1,6 +1,7 @@
-import { app, IpcMainInvokeEvent, ipcMain } from 'electron'
+import { app, dialog, IpcMainInvokeEvent, ipcMain } from 'electron'
 import type { PluginManager } from '../../managers/pluginManager'
 import windowManager from '../../managers/windowManager.js'
+import dndManager from '../../core/dndManager.js'
 import logCollector from '../../core/logCollector.js'
 import clipboardManager from '../../managers/clipboardManager.js'
 import detachedWindowManager from '../../core/detachedWindowManager.js'
@@ -9,12 +10,14 @@ import httpServer from '../../core/httpServer.js'
 import mcpServer from '../../core/mcpServer.js'
 import superPanelManager from '../../core/superPanelManager.js'
 import translationManager from '../../core/translationManager.js'
+import providerManager from '../../core/provider/providerManager.js'
 import aiModelsAPI from '../renderer/aiModels.js'
 import commandsAPI from '../renderer/commands.js'
 import pluginsAPI from '../renderer/plugins.js'
+import type { DeletePluginOptions } from '../renderer/plugins'
+import { promises as fs } from 'fs'
 import settingsAPI from '../renderer/settings.js'
 import systemAPI from '../renderer/system.js'
-import webSearchAPI from '../renderer/webSearch.js'
 import windowAPI from '../renderer/window.js'
 import pluginToolsAPI from './tools'
 import databaseAPI from '../shared/database'
@@ -124,7 +127,9 @@ export class InternalPluginAPI {
       }
 
       // 设置页使用这份 canonical commands 构建 alias 目标列表，不在这里展开 alias 搜索字段。
-      console.log('[Internal] 收到获取指令列表请求（设置页 alias 目标）')
+      // 强制刷新缓存，确保获取最新的指令列表（包括本地启动项）
+      console.log('[Internal] 收到获取指令列表请求（设置页 alias 目标），强制刷新缓存')
+      commandsAPI.invalidateCommandsCache(false)
       const result = await commandsAPI.getCommands()
       console.log('[Internal] 返回指令列表摘要:', {
         commands: result.commands?.length || 0,
@@ -149,7 +154,7 @@ export class InternalPluginAPI {
         aliasCount: inputAliasCount
       })
 
-      // alias 保存链路：归一化 -> 持久化 -> 失效 commands cache -> 通知主窗口刷新搜索索引。
+      // alias 保存链路：归一化 -> 持久化 -> 通知主窗口按当前缓存重建 alias 搜索索引。
       const normalizedAliases = normalizeCommandAliases(aliases)
       const normalizedCommandCount = Object.keys(normalizedAliases).length
       const normalizedAliasEntries = Object.values(normalizedAliases).flat()
@@ -171,10 +176,8 @@ export class InternalPluginAPI {
           commandCount: normalizedCommandCount,
           aliasCount: normalizedAliasEntries.length
         })
-        commandsAPI.invalidateCommandsCache(false)
-        // 只通知渲染进程刷新别名搜索索引，不触发系统应用扫描
         this.mainWindow?.webContents.send('command-aliases-changed')
-        console.log('[Internal] 指令缓存已失效并通知主窗口刷新 alias 搜索索引')
+        console.log('[Internal] 已通知主窗口按当前缓存刷新 alias 搜索索引')
 
         return { success: true }
       } catch (error) {
@@ -214,6 +217,16 @@ export class InternalPluginAPI {
       }
       return await pluginsAPI.getAllPlugins()
     })
+
+    ipcMain.handle(
+      'internal:set-plugin-main-push-enabled',
+      async (event, pluginName: string, enabled: boolean) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:set-plugin-main-push-enabled')
+        }
+        return await pluginsAPI.setPluginMainPushEnabled(pluginName, enabled)
+      }
+    )
 
     ipcMain.handle('internal:select-plugin-file', async (event) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
@@ -357,12 +370,15 @@ export class InternalPluginAPI {
       }
     )
 
-    ipcMain.handle('internal:delete-plugin', async (event, pluginPath: string) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:delete-plugin')
+    ipcMain.handle(
+      'internal:delete-plugin',
+      async (event, pluginPath: string, options?: DeletePluginOptions) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:delete-plugin')
+        }
+        return await pluginsAPI.deletePlugin(pluginPath, options)
       }
-      return await pluginsAPI.deletePlugin(pluginPath)
-    })
+    )
 
     ipcMain.handle('internal:get-running-plugins', async (event) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
@@ -385,12 +401,69 @@ export class InternalPluginAPI {
       return await pluginsAPI.market.fetchPluginMarket()
     })
 
+    ipcMain.handle(
+      'internal:fetch-plugin-market-recommendations',
+      async (event, limit?: number) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:fetch-plugin-market-recommendations')
+        }
+        return await pluginsAPI.market.fetchPluginMarketRecommendations(limit)
+      }
+    )
+
+    ipcMain.handle(
+      'internal:fetch-plugin-market-comments',
+      async (event, pluginName: string, page?: number, pageSize?: number) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:fetch-plugin-market-comments')
+        }
+        return await pluginsAPI.market.fetchComments(pluginName, page, pageSize)
+      }
+    )
+
+    ipcMain.handle(
+      'internal:create-plugin-market-comment',
+      async (event, input: { pluginName: string; content: string; parentId?: number | null }) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:create-plugin-market-comment')
+        }
+        return await pluginsAPI.market.createComment(input)
+      }
+    )
+
+    ipcMain.handle(
+      'internal:toggle-plugin-market-comment-like',
+      async (event, commentId: number) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:toggle-plugin-market-comment-like')
+        }
+        return await pluginsAPI.market.toggleCommentLike(commentId)
+      }
+    )
+
+    ipcMain.handle('internal:delete-plugin-market-comment', async (event, commentId: number) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:delete-plugin-market-comment')
+      }
+      return await pluginsAPI.market.deleteComment(commentId)
+    })
+
     ipcMain.handle('internal:install-plugin-from-market', async (event, plugin: any) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
         throw new PermissionDeniedError('internal:install-plugin-from-market')
       }
-      return await pluginsAPI.installer.installPluginFromMarket(plugin)
+      return await pluginsAPI.installer.installPluginFromMarket(plugin, event.sender)
     })
+
+    ipcMain.handle(
+      'internal:cancel-plugin-market-download',
+      async (event, pluginNameOrTaskId: string) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:cancel-plugin-market-download')
+        }
+        return pluginsAPI.installer.cancelPluginMarketDownload(pluginNameOrTaskId)
+      }
+    )
 
     ipcMain.handle(
       'internal:install-plugin-from-npm',
@@ -428,6 +501,51 @@ export class InternalPluginAPI {
       }
       return await databaseAPI.getPluginDoc(pluginName, docKey)
     })
+
+    ipcMain.handle(
+      'internal:delete-plugin-doc',
+      async (event, pluginName: string, docKey: string) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:delete-plugin-doc')
+        }
+        return await databaseAPI.deletePluginDoc(pluginName, docKey)
+      }
+    )
+
+    ipcMain.handle(
+      'internal:export-plugin-doc',
+      async (event, pluginName: string, docKey: string) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:export-plugin-doc')
+        }
+
+        const result = await databaseAPI.getPluginDoc(pluginName, docKey)
+        if (!result.success) return result
+
+        const targetWindow =
+          detachedWindowManager.getWindowByPluginWebContents(event.sender.id) || this.mainWindow
+        if (!targetWindow) {
+          return { success: false, error: '未找到窗口' }
+        }
+
+        const safePluginName = pluginName.replace(/[\\/:*?"<>|]/g, '_')
+        const safeDocKey = docKey.replace(/[\\/:*?"<>|]/g, '_')
+        const saveResult = await windowManager.withBlurHideSuppressed(() =>
+          dialog.showSaveDialog(targetWindow, {
+            title: '导出文档',
+            defaultPath: `${safePluginName}-${safeDocKey}.json`,
+            filters: [{ name: 'JSON', extensions: ['json'] }]
+          })
+        )
+
+        if (saveResult.canceled || !saveResult.filePath) {
+          return { success: false, canceled: true }
+        }
+
+        await fs.writeFile(saveResult.filePath, JSON.stringify(result.data, null, 2), 'utf-8')
+        return { success: true, exportPath: saveResult.filePath }
+      }
+    )
 
     ipcMain.handle('internal:get-plugin-data-stats', async (event) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
@@ -500,14 +618,142 @@ export class InternalPluginAPI {
       return await aiModelsAPI.deleteModel(modelId)
     })
 
+    // ==================== Provider（翻译 / OCR 等）管理 API ====================
+    ipcMain.handle('internal:providers-get-all', async (event, type?: string) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:providers-get-all')
+      }
+      try {
+        const data = providerManager.getAllProviders(type as never)
+        return { success: true, data }
+      } catch (error: unknown) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : '未知错误'
+        }
+      }
+    })
+
+    ipcMain.handle('internal:providers-get-settings', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:providers-get-settings')
+      }
+      try {
+        return { success: true, data: providerManager.getSettings() }
+      } catch (error: unknown) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : '未知错误'
+        }
+      }
+    })
+
+    ipcMain.handle(
+      'internal:providers-set-enabled',
+      async (event, providerId: string, enabled: boolean) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:providers-set-enabled')
+        }
+        try {
+          const data = providerManager.setEnabled(providerId, enabled)
+          return { success: true, data }
+        } catch (error: unknown) {
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : '未知错误'
+          }
+        }
+      }
+    )
+
+    ipcMain.handle(
+      'internal:providers-set-default',
+      async (event, type: string, providerId: string) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:providers-set-default')
+        }
+        try {
+          const data = providerManager.setDefault(type as never, providerId)
+          return { success: true, data }
+        } catch (error: unknown) {
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : '未知错误'
+          }
+        }
+      }
+    )
+
+    ipcMain.handle('internal:providers-get-params', async (event, providerId: string) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:providers-get-params')
+      }
+      try {
+        return { success: true, data: providerManager.getParams(providerId) }
+      } catch (error: unknown) {
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : '未知错误'
+        }
+      }
+    })
+
+    ipcMain.handle(
+      'internal:providers-set-params',
+      async (event, providerId: string, params: Record<string, unknown>) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:providers-set-params')
+        }
+        try {
+          const data = providerManager.setParams(providerId, params)
+          return { success: true, data }
+        } catch (error: unknown) {
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : '未知错误'
+          }
+        }
+      }
+    )
+
+    // 超级面板翻译状态（供翻译 tab 展示内置 Bergamot 引擎状态）
+    ipcMain.handle('internal:providers-translation-status', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:providers-translation-status')
+      }
+      return translationManager.getStatus()
+    })
+
+    ipcMain.handle(
+      'internal:providers-translation-set-enabled',
+      async (event, enabled: boolean) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:providers-translation-set-enabled')
+        }
+        translationManager.updateEnabled(enabled)
+        return { success: true }
+      }
+    )
+
     // ==================== 全局快捷键 API ====================
     ipcMain.handle(
       'internal:register-global-shortcut',
-      async (event, shortcut: string, target: string) => {
+      async (
+        event,
+        shortcut: string,
+        target: string,
+        autoCopy?: boolean,
+        preScreenshotOptimization?: boolean
+      ) => {
         if (!requireInternalPlugin(this.pluginManager, event)) {
           throw new PermissionDeniedError('internal:register-global-shortcut')
         }
-        return settingsAPI.registerGlobalShortcut(shortcut, target)
+        return settingsAPI.registerGlobalShortcut(
+          shortcut,
+          target,
+          autoCopy ?? false,
+          preScreenshotOptimization ?? false
+        )
       }
     )
 
@@ -525,12 +771,33 @@ export class InternalPluginAPI {
       return await settingsAPI.startHotkeyRecording()
     })
 
+    ipcMain.handle('internal:get-current-shortcut', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:get-current-shortcut')
+      }
+      return settingsAPI.getCurrentShortcutValue()
+    })
+
     ipcMain.handle('internal:update-shortcut', async (event, shortcut: string) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
         throw new PermissionDeniedError('internal:update-shortcut')
       }
       return await settingsAPI.updateShortcut(shortcut)
     })
+
+    ipcMain.handle(
+      'internal:update-global-shortcut-config',
+      async (
+        event,
+        shortcut: string,
+        config: { autoCopy: boolean; preScreenshotOptimization: boolean }
+      ) => {
+        if (!requireInternalPlugin(this.pluginManager, event)) {
+          throw new PermissionDeniedError('internal:update-global-shortcut-config')
+        }
+        return await settingsAPI.updateGlobalShortcutConfig(shortcut, config)
+      }
+    )
 
     // ==================== 应用快捷键 API ====================
     ipcMain.handle(
@@ -570,6 +837,13 @@ export class InternalPluginAPI {
         throw new PermissionDeniedError('internal:select-avatar')
       }
       return await systemAPI.selectAvatar()
+    })
+
+    ipcMain.handle('internal:select-image-file', async (event) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:select-image-file')
+      }
+      return await systemAPI.selectImageFile()
     })
 
     ipcMain.handle('internal:set-theme', async (event, theme: string) => {
@@ -684,6 +958,15 @@ export class InternalPluginAPI {
         return { success: true }
       }
     )
+
+    // 更新窗口呼出位置策略（直接通知主进程）
+    ipcMain.handle('internal:update-window-position-strategy', async (event, strategy: string) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:update-window-position-strategy')
+      }
+      await windowAPI.updateWindowPositionStrategy(strategy)
+      return { success: true }
+    })
 
     // 通知主渲染进程更新显示最近使用配置
     ipcMain.handle(
@@ -855,11 +1138,11 @@ export class InternalPluginAPI {
       return await updaterAPI.checkUpdate()
     })
 
-    ipcMain.handle('internal:updater-start-update', async (event, updateInfo: any) => {
+    ipcMain.handle('internal:updater-start-update', async (event) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
         throw new PermissionDeniedError('internal:updater-start-update')
       }
-      return await updaterAPI.startUpdate(updateInfo)
+      return await updaterAPI.startUpdate()
     })
 
     ipcMain.handle('internal:updater-set-auto-check', async (event, enabled: boolean) => {
@@ -941,6 +1224,23 @@ export class InternalPluginAPI {
       }
     )
 
+    ipcMain.handle('internal:set-game-mode', async (event, v: boolean) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:set-game-mode')
+      }
+      dndManager.manualEnabled = v
+      windowManager.refreshTrayMenu()
+      return { success: true }
+    })
+
+    ipcMain.handle('internal:set-ignore-hotkeys-on-fullscreen', async (event, v: boolean) => {
+      if (!requireInternalPlugin(this.pluginManager, event)) {
+        throw new PermissionDeniedError('internal:set-ignore-hotkeys-on-fullscreen')
+      }
+      dndManager.setIgnoreOnFullscreen(v)
+      return { success: true }
+    })
+
     ipcMain.handle('internal:get-current-window-info', async (event) => {
       if (!requireInternalPlugin(this.pluginManager, event)) {
         throw new PermissionDeniedError('internal:get-current-window-info')
@@ -992,58 +1292,6 @@ export class InternalPluginAPI {
         throw new PermissionDeniedError('internal:analyze-image')
       }
       return await analyzeImage(imagePath)
-    })
-
-    // ==================== 网页快开 API ====================
-    ipcMain.handle('internal:web-search-get-all', async (event) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:web-search-get-all')
-      }
-      try {
-        const engines = webSearchAPI.getAllEngines()
-        return { success: true, data: engines }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '未知错误'
-        }
-      }
-    })
-
-    ipcMain.handle('internal:web-search-add', async (event, engine: any) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:web-search-add')
-      }
-      return await webSearchAPI.addEngine(engine)
-    })
-
-    ipcMain.handle('internal:web-search-update', async (event, engine: any) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:web-search-update')
-      }
-      return await webSearchAPI.updateEngine(engine)
-    })
-
-    ipcMain.handle('internal:web-search-delete', async (event, engineId: string) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:web-search-delete')
-      }
-      return await webSearchAPI.deleteEngine(engineId)
-    })
-
-    ipcMain.handle('internal:web-search-fetch-favicon', async (event, url: string) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:web-search-fetch-favicon')
-      }
-      try {
-        const icon = await webSearchAPI.fetchFavicon(url)
-        return { success: true, data: icon }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '未知错误'
-        }
-      }
     })
 
     // ==================== 调试日志 API ====================

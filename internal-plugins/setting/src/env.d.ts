@@ -22,6 +22,7 @@ declare global {
     ztools: {
       // 获取拖放文件的路径（Electron webUtils）
       getPathForFile: (file: File) => string
+      hideMainWindow: (isRestorePreWindow?: boolean) => boolean | Promise<boolean>
 
       internal: {
         // 数据库操作（主程序专用，直接操作 ZTOOLS 命名空间）
@@ -44,6 +45,10 @@ declare global {
         setPluginDisabled: (
           pluginPath: string,
           disabled: boolean
+        ) => Promise<{ success: boolean; error?: string }>
+        setPluginMainPushEnabled: (
+          pluginName: string,
+          enabled: boolean
         ) => Promise<{ success: boolean; error?: string }>
         getAllPlugins: () => Promise<
           Array<{
@@ -101,7 +106,10 @@ declare global {
         ) => Promise<{ success: boolean; error?: string }>
         // 打包指定开发项目
         packageDevProject: (pluginName: string) => Promise<{ success: boolean; error?: string }>
-        deletePlugin: (pluginPath: string) => Promise<{ success: boolean; error?: string }>
+        deletePlugin: (
+          pluginPath: string,
+          options?: { deleteData?: boolean }
+        ) => Promise<{ success: boolean; error?: string }>
         killPlugin: (pluginPath: string) => Promise<{ success: boolean; error?: string }>
         revealInFinder: (filePath: string) => Promise<void>
         launch: (options: {
@@ -121,11 +129,82 @@ declare global {
           storefront?: any
           error?: string
         }>
+        fetchPluginMarketRecommendations: (limit?: number) => Promise<any[]>
+        fetchPluginMarketComments: (
+          pluginName: string,
+          page?: number,
+          pageSize?: number
+        ) => Promise<{
+          success: boolean
+          data?: {
+            items: Array<{
+              id: number
+              pluginName: string
+              uid: string
+              nickname: string
+              avatarUrl?: string
+              parentId?: number | null
+              parent?: {
+                id: number
+                uid: string
+                nickname: string
+                avatarUrl?: string
+                content: string
+                deleted: boolean
+                createdAt: number
+              } | null
+              content: string
+              likeCount: number
+              liked: boolean
+              createdAt: number
+              updatedAt: number
+            }>
+            page: { page: number; pageSize: number; total: number }
+          }
+          error?: string
+          authRequired?: boolean
+        }>
+        createPluginMarketComment: (input: {
+          pluginName: string
+          content: string
+          parentId?: number | null
+        }) => Promise<{
+          success: boolean
+          data?: any
+          error?: string
+          authRequired?: boolean
+        }>
+        togglePluginMarketCommentLike: (commentId: number) => Promise<{
+          success: boolean
+          data?: { liked: boolean; likeCount: number }
+          error?: string
+          authRequired?: boolean
+        }>
+        deletePluginMarketComment: (commentId: number) => Promise<{
+          success: boolean
+          error?: string
+          authRequired?: boolean
+        }>
         installPluginFromMarket: (plugin: any) => Promise<{
           success: boolean
           error?: string
           plugin?: any
+          cancelled?: boolean
         }>
+        cancelPluginMarketDownload: (
+          pluginNameOrTaskId: string
+        ) => Promise<{ success: boolean; error?: string }>
+        onPluginMarketDownloadProgress: (
+          callback: (payload: {
+            pluginName: string
+            taskId: string
+            status: 'downloading' | 'installing' | 'success' | 'error' | 'cancelled'
+            progress: number | null
+            receivedBytes?: number
+            totalBytes?: number
+            error?: string
+          }) => void
+        ) => () => void
         installPluginFromNpm: (options: {
           packageName: string
           useChinaMirror?: boolean
@@ -153,6 +232,23 @@ declare global {
           success: boolean
           data?: any
           type?: 'document' | 'attachment'
+          error?: string
+        }>
+        deletePluginDoc: (
+          pluginName: string,
+          key: string
+        ) => Promise<{
+          success: boolean
+          deletedCount?: number
+          error?: string
+        }>
+        exportPluginDoc: (
+          pluginName: string,
+          key: string
+        ) => Promise<{
+          success: boolean
+          exportPath?: string
+          canceled?: boolean
           error?: string
         }>
         getPluginDataStats: () => Promise<{
@@ -194,12 +290,18 @@ declare global {
         getCurrentShortcut: () => Promise<string>
         registerGlobalShortcut: (
           shortcut: string,
-          target: string
+          target: string,
+          autoCopy?: boolean,
+          preScreenshotOptimization?: boolean
         ) => Promise<{ success: boolean; error?: string }>
         unregisterGlobalShortcut: (shortcut: string) => Promise<{
           success: boolean
           error?: string
         }>
+        updateGlobalShortcutConfig: (
+          shortcut: string,
+          config: { autoCopy: boolean; preScreenshotOptimization: boolean }
+        ) => Promise<{ success: boolean; error?: string }>
         registerAppShortcut: (
           shortcut: string,
           target: string
@@ -219,10 +321,17 @@ declare global {
         updateAcrylicOpacity: (lightOpacity: number, darkOpacity: number) => Promise<void>
         updatePlaceholder: (placeholder: string) => Promise<void>
         selectAvatar: () => Promise<{ success: boolean; path?: string; error?: string }>
+        selectImageFile: () => Promise<{
+          success: boolean
+          path?: string
+          url?: string
+          error?: string
+        }>
         updateAvatar: (avatar: string) => Promise<void>
         updateAutoPaste: (autoPaste: string) => Promise<void>
         updateAutoClear: (autoClear: string) => Promise<void>
         updateAutoBackToSearch: (autoBackToSearch: string) => Promise<void>
+        updateWindowPositionStrategy: (strategy: string) => Promise<void>
         updateShowRecentInSearch: (showRecentInSearch: boolean) => Promise<void>
         updateMatchRecommendation: (showMatchRecommendation: boolean) => Promise<void>
         updateLocalAppSearch: (enabled: boolean) => Promise<void>
@@ -237,6 +346,8 @@ declare global {
         setTheme: (theme: string) => Promise<void>
         updatePrimaryColor: (primaryColor: string, customColor?: string) => Promise<void>
         setTrayIconVisible: (visible: boolean) => Promise<void>
+        setGameMode: (v: boolean) => Promise<void>
+        setIgnoreHotkeysOnFullscreen: (v: boolean) => Promise<void>
         setFloatingBallEnabled: (enabled: boolean) => Promise<{ success: boolean }>
         setFloatingBallLetter: (letter: string) => Promise<{ success: boolean }>
         getFloatingBallLetter: () => Promise<string>
@@ -259,9 +370,12 @@ declare global {
           hasUpdate: boolean
           latestVersion?: string
           updateInfo?: any
+          migrationRequired?: boolean
+          migrationReasons?: string[]
+          releaseUrl?: string
           error?: string
         }>
-        updaterStartUpdate: (updateInfo: any) => Promise<{
+        updaterStartUpdate: () => Promise<{
           success: boolean
           error?: string
         }>
@@ -271,7 +385,7 @@ declare global {
         }>
 
         // 指令管理
-        // 返回设置页使用的原始指令快照，用于构建 alias 目标列表
+        // 返回设置页使用的原始指令快照，用于构建 alias 目标列表（commands 文本指令 + regexCommands 中可直接触发的 window 指令）
         getCommands: () => Promise<{
           commands: any[]
           regexCommands: any[]
@@ -301,6 +415,7 @@ declare global {
           add: (type: 'file' | 'folder') => Promise<{ success: boolean; error?: string }>
           addByPath: (filePath: string) => Promise<{ success: boolean; error?: string }>
           delete: (id: string) => Promise<{ success: boolean; error?: string }>
+          deleteWhenNotExist: () => Promise<{ success: boolean; error?: string }>
           open: (path: string) => Promise<{ success: boolean; error?: string }>
           updateAlias: (id: string, alias: string) => Promise<{ success: boolean; error?: string }>
         }
@@ -313,17 +428,17 @@ declare global {
           needsAdaptation: boolean
         }>
 
-        // WebDAV 同步
+        // 数据同步（WebSocket 版）
         syncGetConfig: () => Promise<{
           success: boolean
           config?: {
             enabled: boolean
             serverUrl: string
-            username: string
-            password: string
+            token: string
+            refreshToken?: string
             syncInterval: number
             lastSyncTime: number
-            syncPlugins?: boolean
+            username?: string
           }
           error?: string
         }>
@@ -332,49 +447,244 @@ declare global {
           count?: number
           error?: string
         }>
+        syncGetConflictCount: () => Promise<{
+          success: boolean
+          count?: number
+          error?: string
+        }>
+        syncListConflicts: () => Promise<{
+          success: boolean
+          items?: Array<{
+            docId: string
+            winningRev?: string
+            conflictCount: number
+            deleted: boolean
+            lastModified?: number
+          }>
+          error?: string
+        }>
+        syncGetConflictDetail: (docId: string) => Promise<{
+          success: boolean
+          detail?: {
+            docId: string
+            winningRev?: string
+            deleted: boolean
+            winner: any
+            conflicts: any[]
+          }
+          error?: string
+        }>
+        syncResolveConflict: (
+          docId: string,
+          sourceRev: string
+        ) => Promise<{
+          success: boolean
+          rev?: string
+          error?: string
+        }>
         syncStopAutoSync: () => Promise<{
           success: boolean
           error?: string
         }>
-        syncTestConnection: (config: {
+        syncTestConnection: (config: { serverUrl: string }) => Promise<{
+          success: boolean
+          error?: string
+        }>
+        syncGetCaptchaConfig: (params: { serverUrl: string }) => Promise<{
+          success: boolean
+          config?: {
+            enabled: boolean
+            prefix?: string
+            sceneId?: string
+            encryptedSceneId?: string
+            region?: string
+          }
+          error?: string
+        }>
+        syncLogin: (params: {
           serverUrl: string
           username: string
           password: string
+          captchaVerifyParam?: string
         }) => Promise<{
           success: boolean
+          token?: string
+          refreshToken?: string
+          isNew?: boolean
           error?: string
         }>
         syncSaveConfig: (config: {
           enabled: boolean
           serverUrl: string
-          username: string
-          password: string
+          token: string
+          refreshToken?: string
           syncInterval: number
-          syncPlugins?: boolean
+          username?: string
         }) => Promise<{
+          success: boolean
+          error?: string
+        }>
+        syncGetState: () => Promise<{
+          state: string
+        }>
+        syncGetStatus: () => Promise<{
+          success: boolean
+          status?: {
+            config?: {
+              enabled: boolean
+              serverUrl: string
+              token: string
+              refreshToken?: string
+              syncInterval: number
+              lastSyncTime: number
+              deviceId: string
+              username?: string
+            } | null
+            state: string
+            loggedIn: boolean
+            username: string
+            lastSyncTime: number
+            unsyncedCount: number
+            conflictCount: number
+            retryStatus?: {
+              pendingPushBatches: number
+              pendingUploads: number
+              pendingDownloads: number
+              failedPermanent: number
+              authRequired: number
+              lastError?: string
+              nextRetryAt?: number
+            } | null
+          }
+          error?: string
+        }>
+        syncGetDefaultImportStatus: () => Promise<{
+          success: boolean
+          status?: {
+            pending: boolean
+            uid: string | null
+            defaultDocCount: number
+            targetDocCount: number
+            skipped: boolean
+            imported: boolean
+          }
+          error?: string
+        }>
+        syncImportDefaultData: () => Promise<{
+          success: boolean
+          result?: {
+            importedDocs: number
+            importedAttachments: number
+          }
+          error?: string
+        }>
+        syncSkipDefaultImport: () => Promise<{
+          success: boolean
+          error?: string
+        }>
+        syncGetRetryStatus: () => Promise<{
+          success: boolean
+          status?: {
+            pendingPushBatches: number
+            pendingUploads: number
+            pendingDownloads: number
+            failedPermanent: number
+            authRequired: number
+            lastError?: string
+            nextRetryAt?: number
+          } | null
+          error?: string
+        }>
+        syncGetAccountStats: () => Promise<{
+          success: boolean
+          stats?: {
+            documentCount: number
+            attachmentCount: number
+            storageBytes: number
+            monthlyTraffic: number
+          }
+          error?: string
+        }>
+        syncGetAccountProfile: () => Promise<{
+          success: boolean
+          profile?: {
+            uid: string
+            nickname?: string
+            avatarUrl?: string
+          }
+          error?: string
+        }>
+        syncUploadAccountAvatar: (avatarPath: string) => Promise<{
+          success: boolean
+          profile?: {
+            uid: string
+            nickname?: string
+            avatarUrl?: string
+          }
+          error?: string
+        }>
+        syncUpdateNickname: (params: {
+          serverUrl: string
+          token: string
+          nickname: string
+        }) => Promise<{
+          success: boolean
+          profile?: {
+            uid: string
+            nickname?: string
+            avatarUrl?: string
+          }
+          error?: string
+        }>
+        syncGithubInitSession: (params: { serverUrl: string }) => Promise<{
+          success: boolean
+          sessionId?: string
+          expiresIn?: number
+          error?: string
+        }>
+        syncGithubOpenBrowser: (params: { serverUrl: string; sessionId: string }) => Promise<{
+          success: boolean
+          error?: string
+        }>
+        syncGithubPollStatus: (params: { serverUrl: string; sessionId: string }) => Promise<{
+          success: boolean
+          status?: 'pending' | 'success'
+          token?: string
+          refreshToken?: string
+          username?: string
+          isNew?: boolean
+          error?: string
+        }>
+        syncRetryNow: () => Promise<{
           success: boolean
           error?: string
         }>
         syncPerformSync: () => Promise<{
           success: boolean
-          result?: {
-            uploaded: number
-            downloaded: number
-            errors: number
-            pluginsUploaded?: number
-            pluginsDownloaded?: number
-            pluginsDeleted?: number
-          }
           error?: string
         }>
-        syncForceDownloadFromCloud: () => Promise<{
+        syncForcePushAll: () => Promise<{
           success: boolean
-          result?: {
-            downloaded: number
-            errors: number
-          }
           error?: string
         }>
+        syncResetLocalSyncState: () => Promise<{
+          success: boolean
+          documentsMarked?: number
+          tasksCleared?: number
+          error?: string
+        }>
+        onSyncStatusChanged?: (
+          callback: (payload: {
+            state?: string
+            retryStatus?: any
+            lastSyncTime?: number
+            lastError?: string
+            refresh?: boolean
+          }) => void
+        ) => () => void
+        onSyncAccountStorageChanged?: (
+          callback: (payload: { username?: string | null }) => void
+        ) => () => void
 
         // AI 模型管理
         aiModels: {
@@ -384,11 +694,79 @@ declare global {
           delete: (id: string) => Promise<{ success: boolean; error?: string }>
         }
 
+        // Provider（翻译 / OCR 等）管理
+        providers: {
+          getAll: (type?: 'translation' | 'ocr') => Promise<{
+            success: boolean
+            data?: Array<{
+              id: string
+              type: 'translation' | 'ocr'
+              label: string
+              description: string
+              source: 'builtin' | 'plugin'
+              pluginName?: string
+              pluginPath?: string
+              pluginLogo?: string
+            }>
+            error?: string
+          }>
+          getSettings: () => Promise<{
+            success: boolean
+            data?: {
+              enabled: Partial<Record<'translation' | 'ocr', string[]>>
+              defaultId: Partial<Record<'translation' | 'ocr', string>>
+              params: Record<string, Record<string, unknown>>
+            }
+            error?: string
+          }>
+          setEnabled: (
+            providerId: string,
+            enabled: boolean
+          ) => Promise<{
+            success: boolean
+            data?: {
+              enabled: Partial<Record<'translation' | 'ocr', string[]>>
+              defaultId: Partial<Record<'translation' | 'ocr', string>>
+              params: Record<string, Record<string, unknown>>
+            }
+            error?: string
+          }>
+          setDefault: (
+            type: 'translation' | 'ocr',
+            providerId: string
+          ) => Promise<{
+            success: boolean
+            data?: {
+              enabled: Partial<Record<'translation' | 'ocr', string[]>>
+              defaultId: Partial<Record<'translation' | 'ocr', string>>
+              params: Record<string, Record<string, unknown>>
+            }
+            error?: string
+          }>
+          getParams: (
+            providerId: string
+          ) => Promise<{ success: boolean; data?: Record<string, unknown>; error?: string }>
+          setParams: (
+            providerId: string,
+            params: Record<string, unknown>
+          ) => Promise<{ success: boolean; data?: any; error?: string }>
+          // 翻译引擎（内置 Bergamot）状态与总开关
+          getTranslationStatus: () => Promise<{
+            status: 'idle' | 'downloading' | 'initializing' | 'ready' | 'error'
+            error?: string
+          }>
+          setTranslationEnabled: (enabled: boolean) => Promise<{ success: boolean }>
+        }
+
         // 网页快开
         webSearch: {
-          getAll: () => Promise<{ success: boolean; data?: any[]; error?: string }>
-          add: (engine: any) => Promise<{ success: boolean; error?: string }>
-          update: (engine: any) => Promise<{ success: boolean; error?: string }>
+          getAll: () => Promise<{
+            success: boolean
+            data?: WebSearchEngine[]
+            error?: string
+          }>
+          add: (engine: WebSearchEngine) => Promise<{ success: boolean; error?: string }>
+          update: (engine: WebSearchEngine) => Promise<{ success: boolean; error?: string }>
           delete: (id: string) => Promise<{ success: boolean; error?: string }>
           fetchFavicon: (
             url: string
@@ -410,6 +788,8 @@ declare global {
           pid?: number
           title?: string
           appPath?: string
+          className?: string
+          hwnd?: number
         } | null>
 
         // 唤醒黑名单

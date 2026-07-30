@@ -4,31 +4,45 @@ import { DetailPanel } from '@/components'
 import PluginDetailHeader from './PluginDetailHeader.vue'
 import PluginDetailTabs from './PluginDetailTabs.vue'
 import PluginDetailToolbar from './PluginDetailToolbar.vue'
-import type { PluginItem, TabId } from './types'
+import type { PluginDownloadState, PluginItem, PluginUninstallOptions, TabId } from './types'
 import { usePluginDetail } from './usePluginDetail'
 
-const props = defineProps<{
-  plugin: PluginItem
-  isLoading?: boolean
-  isRunning?: boolean
-  // 已安装插件特有
-  isPinned?: boolean
-  isDisabled?: boolean
-  // 功能开关
-  showPinButton?: boolean
-  showDisableToggle?: boolean
-  showComments?: boolean
-  showSize?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    plugin: PluginItem
+    isLoading?: boolean
+    downloadState?: PluginDownloadState
+    isRunning?: boolean
+    // 已安装插件特有
+    isPinned?: boolean
+    isDisabled?: boolean
+    // 功能开关
+    showPinButton?: boolean
+    showDisableToggle?: boolean
+    showDetail?: boolean
+    showCommands?: boolean
+    showComments?: boolean
+    showData?: boolean
+    showSize?: boolean
+    showDownloadCount?: boolean
+    showMarketButton?: boolean
+  }>(),
+  {
+    showDetail: true,
+    showCommands: true,
+    showData: true
+  }
+)
 
 const emit = defineEmits<{
   (e: 'back'): void
   (e: 'open'): void
   (e: 'download'): void
   (e: 'upgrade'): void
-  (e: 'uninstall'): void
+  (e: 'uninstall', options: PluginUninstallOptions): void
   (e: 'kill'): void
   (e: 'open-folder'): void
+  (e: 'open-market'): void
   (e: 'toggle-pin'): void
   (e: 'toggle-disabled', disabled: boolean): void
   (e: 'tab-switch', tabId: TabId): void
@@ -43,10 +57,13 @@ const {
   isAutoKill,
   isAutoDetach,
   isAutoStart,
+  isMainPushEnabled,
+  pluginHasMainPush,
   toggleSettingsDropdown,
   toggleAutoKill,
   toggleAutoDetach,
   toggleAutoStart,
+  toggleMainPushEnabled,
   // Tab
   activeTab,
   availableTabs,
@@ -76,7 +93,10 @@ const {
 } = usePluginDetail({
   plugin: pluginRef,
   isRunning: isRunningRef,
-  showComments: props.showComments
+  showDetail: props.showDetail,
+  showComments: props.showComments,
+  showCommands: props.showCommands,
+  showData: props.showData
 })
 
 function onSwitchTab(tabId: TabId): void {
@@ -92,33 +112,39 @@ function onSwitchTab(tabId: TabId): void {
         :is-running="isRunning"
         :is-development="plugin.isDevelopment"
         :installed="plugin.installed"
-        :can-upgrade="canUpgrade"
         :is-pinned="isPinned"
         :is-disabled="isDisabled"
         :show-pin-button="showPinButton"
         :show-disable-toggle="showDisableToggle"
+        :show-market-button="showMarketButton"
         :show-settings-dropdown="showSettingsDropdown"
         :is-auto-kill="isAutoKill"
         :is-auto-detach="isAutoDetach"
         :is-auto-start="isAutoStart"
+        :is-main-push-enabled="isMainPushEnabled"
+        :show-main-push-toggle="pluginHasMainPush"
         @open="emit('open')"
         @kill="emit('kill')"
         @open-folder="emit('open-folder')"
-        @uninstall="handleUninstall(() => emit('uninstall'))"
+        @open-market="emit('open-market')"
+        @uninstall="handleUninstall((options) => emit('uninstall', options))"
         @toggle-pin="emit('toggle-pin')"
         @toggle-disabled="emit('toggle-disabled', $event)"
         @toggle-settings-dropdown="toggleSettingsDropdown"
         @toggle-auto-kill="toggleAutoKill"
         @toggle-auto-detach="toggleAutoDetach"
         @toggle-auto-start="toggleAutoStart"
+        @toggle-main-push-enabled="toggleMainPushEnabled"
       />
     </template>
 
     <PluginDetailHeader
       :plugin="plugin"
       :is-loading="isLoading"
+      :download-state="downloadState"
       :can-upgrade="canUpgrade"
       :show-size="showSize"
+      :show-download-count="showDownloadCount"
       @download="emit('download')"
       @upgrade="emit('upgrade')"
     >

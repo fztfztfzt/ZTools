@@ -1,11 +1,12 @@
 import { createHash } from 'crypto'
-import { app, clipboard, nativeImage } from 'electron'
-import { promises as fs } from 'fs'
+import { clipboard, nativeImage } from 'electron'
+import { existsSync, promises as fs } from 'fs'
 import path from 'path'
 
 import os from 'os'
 import { v4 as uuidv4 } from 'uuid'
 import lmdbInstance from '../core/lmdb/lmdbInstance'
+import { getClipboardPath } from '../core/appData/appDataPaths'
 import {
   hasClipboardFiles,
   readClipboardFilePaths,
@@ -19,11 +20,17 @@ import ClipboardMonitor, { WindowMonitor, WindowManager } from '../core/native'
 // 剪贴板类型
 type ClipboardType = 'text' | 'image' | 'file'
 
-type LastCopiedContent = {
+export type LastCopiedContent = {
   type: 'text' | 'image' | 'file'
   data: string | FileItem[]
   timestamp: number
+  sequence: number
 }
+
+export type ClipboardWriteContentData =
+  | { type: 'text'; content: string }
+  | { type: 'image'; content: string }
+  | { type: 'file'; content: string | string[] }
 
 // 文件项
 interface FileItem {
@@ -49,7 +56,10 @@ interface ClipboardItem {
 
 // 窗口激活信息
 interface WindowActivationInfo {
-  app: string
+  app?: string
+  platform?: 'win32' | 'darwin'
+  kind?: 'windows-explorer' | 'windows-file-dialog' | 'mac-finder' | 'mac-file-dialog'
+  preciseTarget?: boolean
   bundleId?: string
   pid?: number
   title?: string
@@ -60,6 +70,12 @@ interface WindowActivationInfo {
   appPath?: string
   className?: string // Windows 窗口类名（CabinetWClass/Progman/WorkerW 等）
   hwnd?: number // Windows 窗口句柄（用于 COM 查询 Explorer 路径）
+  windowId?: number
+  finderId?: number
+  path?: string
+  url?: string
+  axRole?: string
+  axSubrole?: string
 }
 
 // 配置
@@ -94,12 +110,17 @@ class ClipboardManager {
 
   // 记录最后一次复制的内容（统一管理）
   private lastCopiedContent: LastCopiedContent | null = null
+  private lastCopiedSequence = 0
+  private lastCopiedSequenceWaiters = new Map<number, Set<(content: LastCopiedContent) => void>>()
+
+  // 上一次保存到历史的 hash，用于连续重复内容去重
+  private lastSavedHash: string | null = null
 
   // 临时取消剪贴板监听的计时器（防止 paste API 写入剪贴板时自我触发）
   private cancelWatchTimeout: ReturnType<typeof setTimeout> | null = null
 
   constructor() {
-    this.IMAGE_DIR = path.join(app.getPath('userData'), 'clipboard', 'images')
+    this.IMAGE_DIR = path.join(getClipboardPath(), 'images')
     this.clipboardMonitor = new ClipboardMonitor()
     this.windowMonitor = new WindowMonitor()
     this.init()
@@ -152,6 +173,10 @@ class ClipboardManager {
     className?: string
     hwnd?: number
   }): void {
+    //Windows下任务栏成为前台窗口时，阻止当前窗口数据的切换
+    if (data.app === 'explorer.exe' && data.className === 'Shell_TrayWnd') {
+      return
+    }
     // 直接使用原生数据，保留所有字段
     this.currentWindow = {
       app: data.app,
@@ -214,7 +239,7 @@ class ClipboardManager {
     try {
       let item: Partial<ClipboardItem> | null = null
 
-      // 优先级：文件 > 图片 > 文本
+      // 优先级：文件 > 图片（仅纯图片）> 文本
       // 跨平台文件检测
       let hasFiles = false
       try {
@@ -226,20 +251,45 @@ class ClipboardManager {
 
       if (hasFiles) {
         item = await this.handleFile()
-      } else if (!clipboard.readImage().isEmpty()) {
+      } else if (this.shouldTreatAsImage()) {
         item = await this.handleImage()
       } else {
         item = await this.handleText()
       }
 
       if (item) {
-        // console.log('[Clipboard] 新剪贴板内容:', item)
+        // 连续复制相同内容时跳过记录（保留顺序去重）
+        if (item.hash && item.hash === this.lastSavedHash) {
+          console.log('[Clipboard] 连续重复内容，跳过保存:', item.preview)
+          return
+        }
         await this.saveItem(item as ClipboardItem)
+        if (item.hash) {
+          this.lastSavedHash = item.hash
+        }
         // 通知插件剪贴板变化
         pluginManager?.sendPluginMessage('clipboard-change', item)
       }
     } catch (error) {
       console.error('[Clipboard] 处理剪贴板失败:', error)
+    }
+  }
+
+  /**
+   * 判断剪贴板是否应按图片处理。
+   *
+   * Word / WPS 等 Office 应用复制文本时，会额外写入选区的 TIFF/PDF 渲染，
+   * 使 readImage() 非空。这类情况下板上同时存在有效纯文本，应按文本处理。
+   */
+  private shouldTreatAsImage(): boolean {
+    try {
+      if (clipboard.readImage().isEmpty()) {
+        return false
+      }
+      return clipboard.readText().trim().length === 0
+    } catch (error) {
+      console.error('[Clipboard] 检测图片剪贴板失败:', error)
+      return false
     }
   }
 
@@ -262,8 +312,10 @@ class ClipboardManager {
       this.lastCopiedContent = {
         type: 'file',
         data: files, // 存储完整的 FileItem 对象
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        sequence: ++this.lastCopiedSequence
       }
+      this.resolveLastCopiedSequenceWaiters(this.lastCopiedContent)
 
       // 生成 hash（基于所有文件路径）
       const hashContent = files.map((f) => f.path).join('|')
@@ -308,8 +360,10 @@ class ClipboardManager {
       this.lastCopiedContent = {
         type: 'image',
         data: base64,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        sequence: ++this.lastCopiedSequence
       }
+      this.resolveLastCopiedSequenceWaiters(this.lastCopiedContent)
 
       // 检查图片大小
       if (buffer.length > this.config.maxImageSize) {
@@ -366,8 +420,10 @@ class ClipboardManager {
     this.lastCopiedContent = {
       type: 'text',
       data: text,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      sequence: ++this.lastCopiedSequence
     }
+    this.resolveLastCopiedSequenceWaiters(this.lastCopiedContent)
 
     return {
       id: uuidv4(),
@@ -376,6 +432,19 @@ class ClipboardManager {
       hash: createHash('md5').update(text).digest('hex'),
       content: text,
       preview: text.length > 100 ? text.slice(0, 100) + '...' : text
+    }
+  }
+
+  private resolveLastCopiedSequenceWaiters(content: LastCopiedContent): void {
+    for (const [minSequence, waiters] of this.lastCopiedSequenceWaiters.entries()) {
+      if (content.sequence <= minSequence) {
+        continue
+      }
+
+      for (const resolve of waiters) {
+        resolve(content)
+      }
+      this.lastCopiedSequenceWaiters.delete(minSequence)
     }
   }
 
@@ -753,22 +822,36 @@ class ClipboardManager {
     }
   }
 
-  // 直接写入内容到剪贴板
-  public writeContent(data: { type: 'text' | 'image'; content: string }): boolean {
+  /**
+   * 将文本、图片或文件路径直接写入系统剪贴板。
+   *
+   * @param data 待写入的剪贴板内容，文件类型支持单路径或路径数组
+   * @returns 内容成功写入系统剪贴板时返回 true，否则返回 false
+   */
+  public writeContent(data: ClipboardWriteContentData): boolean {
     try {
       if (data.type === 'text') {
+        // 文本内容必须保持字符串形式，拒绝来自无类型调用方的数组输入。
+        if (typeof data.content !== 'string') {
+          return false
+        }
         clipboard.writeText(data.content)
         return true
       } else if (data.type === 'image') {
-        // 1. 尝试作为 DataURL 处理
+        // 图片内容必须为可解析的字符串，避免数组被隐式转换。
+        if (typeof data.content !== 'string') {
+          return false
+        }
+
+        // 优先按 Data URL 解析图片内容。
         let image = nativeImage.createFromDataURL(data.content)
 
-        // 2. 如果为空，尝试作为文件路径处理
+        // Data URL 无效时尝试将内容作为本地图片路径。
         if (image.isEmpty()) {
           image = nativeImage.createFromPath(data.content)
         }
 
-        // 3. 如果仍为空，尝试作为 Base64 处理
+        // 路径无效时最后尝试将裸 Base64 内容解码为图片。
         if (image.isEmpty()) {
           try {
             image = nativeImage.createFromBuffer(Buffer.from(data.content, 'base64'))
@@ -784,12 +867,68 @@ class ClipboardManager {
 
         console.error('[Clipboard] 无效的图片内容')
         return false
+      } else if (data.type === 'file') {
+        // 统一转换为数组，并过滤空路径、不存在路径及无类型调用方传入的非法成员。
+        const contents = Array.isArray(data.content) ? data.content : [data.content]
+        const filePaths = contents.filter(
+          (filePath): filePath is string =>
+            typeof filePath === 'string' && filePath.trim().length > 0 && existsSync(filePath)
+        )
+
+        // 不允许写入空文件列表，避免清空或污染当前系统剪贴板。
+        if (filePaths.length === 0) {
+          console.error('[Clipboard] 没有可写入剪贴板的有效文件路径')
+          return false
+        }
+
+        return writeClipboardFiles(filePaths)
       }
       return false
     } catch (error) {
       console.error('[Clipboard] 写入内容失败:', error)
       return false
     }
+  }
+
+  // 获取最后一次复制内容的序号
+  public getLastCopiedSequence(): number {
+    return this.lastCopiedContent?.sequence ?? 0
+  }
+
+  /**
+   * 等待下一次晚于指定序号的复制内容。
+   * 若复制动作没有真正写入剪贴板，会在超时后返回 null，避免快捷键链路永久挂起。
+   */
+  public waitForNextCopiedContent(
+    minSequence: number,
+    timeoutMs: number = 1500
+  ): Promise<LastCopiedContent | null> {
+    const latestContent = this.lastCopiedContent
+    if (latestContent && latestContent.sequence > minSequence) {
+      return Promise.resolve(latestContent)
+    }
+
+    return new Promise((resolve) => {
+      const waiters = this.lastCopiedSequenceWaiters.get(minSequence) ?? new Set()
+      let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        waiters.delete(wrappedResolve)
+        if (waiters.size === 0) {
+          this.lastCopiedSequenceWaiters.delete(minSequence)
+        }
+        resolve(null)
+      }, timeoutMs)
+
+      const wrappedResolve = (content: LastCopiedContent): void => {
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        resolve(content)
+      }
+
+      waiters.add(wrappedResolve)
+      this.lastCopiedSequenceWaiters.set(minSequence, waiters)
+    })
   }
 
   // 获取最后一次复制的文本（在指定时间内）- 兼容旧 API
@@ -806,28 +945,36 @@ class ClipboardManager {
 
   // 获取最后复制的内容（统一接口）
   public async getLastCopiedContent(
-    timeLimit?: number // 可选：时间限制（毫秒），不传或传 0 表示无时间限制
+    timeLimit?: number, // 可选：时间限制（毫秒），不传或传 0 表示无时间限制
+    minSequence?: number // 可选：仅接受晚于该序号的新复制内容
   ): Promise<LastCopiedContent | null> {
     const cachedContent = this.getValidLastCopiedContent(timeLimit)
-    if (cachedContent) {
+    if (cachedContent && (!minSequence || cachedContent.sequence > minSequence)) {
+      console.log('[Clipboard] 获取到有效的最后复制内容，直接返回缓存')
       return cachedContent
     }
 
-    const initialTimestamp = this.lastCopiedContent?.timestamp ?? 0
+    const initialSequence = Math.max(this.lastCopiedContent?.sequence ?? 0, minSequence ?? 0)
     const waitMs =
       timeLimit && timeLimit > 0
         ? Math.min(timeLimit, CLIPBOARD_READY_WAIT_MS)
         : CLIPBOARD_READY_WAIT_MS
-    const deadline = Date.now() + waitMs
+    const waitStartAt = Date.now()
+    const deadline = waitStartAt + waitMs
 
     while (Date.now() < deadline) {
       await sleep(CLIPBOARD_RETRY_INTERVAL_MS)
 
       const latestContent = this.getValidLastCopiedContent(timeLimit)
-      if (latestContent && latestContent.timestamp !== initialTimestamp) {
+      if (latestContent && latestContent.sequence > initialSequence) {
+        console.log(
+          `[Clipboard] 在等待期间检测到新的复制内容，已更新缓存，等待了 ${Date.now() - waitStartAt}ms`
+        )
         return latestContent
       }
     }
+
+    console.log('[Clipboard] 等待新的复制内容超时，返回 null')
 
     return null
   }

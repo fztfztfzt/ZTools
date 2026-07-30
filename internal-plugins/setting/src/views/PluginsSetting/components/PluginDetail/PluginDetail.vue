@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { PluginDetail as SharedPluginDetail } from '@/components'
+import type { PluginUninstallOptions } from '@/components'
 
 defineProps<{
   plugin: any
@@ -7,6 +8,7 @@ defineProps<{
   isRunning?: boolean
   isPinned?: boolean
   isDisabled?: boolean
+  showMarketButton?: boolean
 }>()
 
 defineEmits<{
@@ -14,9 +16,10 @@ defineEmits<{
   (e: 'open'): void
   (e: 'download'): void
   (e: 'upgrade'): void
-  (e: 'uninstall'): void
+  (e: 'uninstall', options: PluginUninstallOptions): void
   (e: 'kill'): void
   (e: 'open-folder'): void
+  (e: 'open-market'): void
 
   (e: 'toggle-pin'): void
   (e: 'toggle-disabled', disabled: boolean): void
@@ -32,14 +35,17 @@ defineEmits<{
     :is-disabled="isDisabled"
     :show-pin-button="true"
     :show-disable-toggle="true"
+    :show-market-button="showMarketButton"
+    :show-detail="false"
     :show-size="false"
     @back="$emit('back')"
     @open="$emit('open')"
     @download="$emit('download')"
     @upgrade="$emit('upgrade')"
-    @uninstall="$emit('uninstall')"
+    @uninstall="$emit('uninstall', $event)"
     @kill="$emit('kill')"
     @open-folder="$emit('open-folder')"
+    @open-market="$emit('open-market')"
     @toggle-pin="$emit('toggle-pin')"
     @toggle-disabled="$emit('toggle-disabled', $event)"
   />

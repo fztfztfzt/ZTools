@@ -1,7 +1,12 @@
 import { marked } from 'marked'
 import { computed, onMounted, onUnmounted, ref, watch, type Ref } from 'vue'
 import { useToast } from '@/components'
-import type { DocItem, PluginItem, TabId, TabItem } from './types'
+import type { DocItem, PluginItem, PluginUninstallOptions, TabId, TabItem } from './types'
+import {
+  ENABLED_MAIN_PUSH_PLUGINS_KEY,
+  normalizeConfigList,
+  isMainPushPluginEnabled
+} from '@shared/pluginSettings'
 
 // 配置 marked
 marked.setOptions({
@@ -12,31 +17,44 @@ marked.setOptions({
 export interface UsePluginDetailOptions {
   plugin: Ref<PluginItem>
   isRunning?: Ref<boolean | undefined>
+  /** 是否显示详情/README Tab */
+  showDetail?: boolean
   /** 是否显示留言 Tab */
   showComments?: boolean
+  /** 是否显示指令列表 Tab */
+  showCommands?: boolean
+  /** 是否显示插件数据 Tab */
+  showData?: boolean
 }
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
 export function usePluginDetail(options: UsePluginDetailOptions) {
-  const { plugin, isRunning, showComments = false } = options
-  const { success, error, confirm } = useToast()
+  const {
+    plugin,
+    isRunning,
+    showDetail = true,
+    showComments = false,
+    showCommands = true,
+    showData = true
+  } = options
+  const { success, error, confirm, confirmWithExtra } = useToast()
 
   // 插件设置状态
   const showSettingsDropdown = ref(false)
   const isAutoKill = ref(false)
   const isAutoDetach = ref(false)
   const isAutoStart = ref(false)
+  const isMainPushEnabled = ref(false)
 
   // 当前详情页插件的有效名称（已包含 __dev 后缀）
   const currentPluginName = computed(() => plugin.value.name || null)
-
-  /** 解析配置列表，兼容旧式 { pluginName, source } 和新式 string */
-  function normalizeConfigList(data: unknown): string[] {
-    if (!Array.isArray(data)) return []
-    return data
-      .map((item) => (typeof item === 'string' ? item : (item?.pluginName ?? '')))
-      .filter(Boolean)
-  }
+  const pluginHasMainPush = computed(() =>
+    Boolean(
+      plugin.value.features?.some(
+        (feature: any) => feature?.mainPush && Array.isArray(feature.cmds)
+      )
+    )
+  )
 
   /** 切换字符串列表中的某项 */
   function toggleInList(list: string[], name: string): string[] {
@@ -58,7 +76,7 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
     if (!plugin.value.name) return
 
     try {
-      const killData = await window.ztools.internal.dbGet('outKillPlugin')
+      const killData = await window.ztools.internal.dbGet('out-kill-plugin')
       if (Array.isArray(killData) && currentPluginName.value) {
         isAutoKill.value = normalizeConfigList(killData).includes(currentPluginName.value)
       }
@@ -67,7 +85,7 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
     }
 
     try {
-      const detachData = await window.ztools.internal.dbGet('autoDetachPlugin')
+      const detachData = await window.ztools.internal.dbGet('auto-detach-plugin')
       if (Array.isArray(detachData) && currentPluginName.value) {
         isAutoDetach.value = normalizeConfigList(detachData).includes(currentPluginName.value)
       }
@@ -76,12 +94,24 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
     }
 
     try {
-      const startData = await window.ztools.internal.dbGet('autoStartPlugin')
+      const startData = await window.ztools.internal.dbGet('auto-start-plugin')
       if (Array.isArray(startData) && currentPluginName.value) {
         isAutoStart.value = normalizeConfigList(startData).includes(currentPluginName.value)
       }
     } catch (err) {
       console.debug('未找到 autoStartPlugin 配置', err)
+    }
+
+    try {
+      const mainPushData = await window.ztools.internal.dbGet(ENABLED_MAIN_PUSH_PLUGINS_KEY)
+      if (currentPluginName.value) {
+        isMainPushEnabled.value = isMainPushPluginEnabled(
+          currentPluginName.value,
+          normalizeConfigList(mainPushData)
+        )
+      }
+    } catch (err) {
+      console.debug('未找到 enabled-main-push-plugin 配置', err)
     }
   }
 
@@ -91,14 +121,14 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
     let list: string[] = []
     try {
-      const data = await window.ztools.internal.dbGet('outKillPlugin')
+      const data = await window.ztools.internal.dbGet('out-kill-plugin')
       list = normalizeConfigList(data)
     } catch {
       // ignore
     }
 
     list = toggleInList(list, currentPluginName.value)
-    await window.ztools.internal.dbPut('outKillPlugin', list)
+    await window.ztools.internal.dbPut('out-kill-plugin', list)
     isAutoKill.value = list.includes(currentPluginName.value)
   }
 
@@ -108,14 +138,14 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
     let list: string[] = []
     try {
-      const data = await window.ztools.internal.dbGet('autoDetachPlugin')
+      const data = await window.ztools.internal.dbGet('auto-detach-plugin')
       list = normalizeConfigList(data)
     } catch {
       // ignore
     }
 
     list = toggleInList(list, currentPluginName.value)
-    await window.ztools.internal.dbPut('autoDetachPlugin', list)
+    await window.ztools.internal.dbPut('auto-detach-plugin', list)
     isAutoDetach.value = list.includes(currentPluginName.value)
   }
 
@@ -125,15 +155,30 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
     let list: string[] = []
     try {
-      const data = await window.ztools.internal.dbGet('autoStartPlugin')
+      const data = await window.ztools.internal.dbGet('auto-start-plugin')
       list = normalizeConfigList(data)
     } catch {
       // ignore
     }
 
     list = toggleInList(list, currentPluginName.value)
-    await window.ztools.internal.dbPut('autoStartPlugin', list)
+    await window.ztools.internal.dbPut('auto-start-plugin', list)
     isAutoStart.value = list.includes(currentPluginName.value)
+  }
+
+  async function toggleMainPushEnabled(): Promise<void> {
+    if (!currentPluginName.value) return
+
+    const nextEnabled = !isMainPushEnabled.value
+    const result = await window.ztools.internal.setPluginMainPushEnabled(
+      currentPluginName.value,
+      nextEnabled
+    )
+    if (result.success) {
+      isMainPushEnabled.value = nextEnabled
+    } else {
+      error(`更新搜索栏推送状态失败: ${result.error || '未知错误'}`)
+    }
   }
 
   // Tab 状态
@@ -166,12 +211,17 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
   // 可用的 Tab
   const availableTabs = computed(() => {
-    const tabs: TabItem[] = [
-      { id: 'detail', label: '详情' },
-      { id: 'commands', label: '指令列表' }
-    ]
+    const tabs: TabItem[] = []
 
-    if (plugin.value.installed) {
+    if (showDetail) {
+      tabs.push({ id: 'detail', label: '详情' })
+    }
+
+    if (showCommands) {
+      tabs.push({ id: 'commands', label: '指令列表' })
+    }
+
+    if (showData && plugin.value.installed) {
       tabs.push({ id: 'data', label: '数据' })
     }
 
@@ -184,6 +234,7 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
   // 切换 Tab
   function switchTab(tabId: TabId): void {
+    if (!availableTabs.value.some((tab) => tab.id === tabId)) return
     activeTab.value = tabId
 
     if (tabId === 'data' && !docKeys.value.length && !dataLoading.value) {
@@ -193,28 +244,12 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
   // 加载 README
   async function loadReadme(): Promise<void> {
+    if (!showDetail) return
     readmeLoading.value = true
     readmeError.value = ''
 
     try {
-      if (plugin.value.installed && plugin.value.path) {
-        const result = await window.ztools.internal.getPluginReadme(plugin.value.path)
-        if (result.success && result.content) {
-          readmeContent.value = result.content
-          return
-        }
-
-        if (plugin.value.name) {
-          console.log('本地 README 不存在，尝试从 GitHub 获取:', plugin.value.name)
-          const remoteResult = await window.ztools.internal.getPluginReadme(plugin.value.name)
-          if (remoteResult.success && remoteResult.content) {
-            readmeContent.value = remoteResult.content
-            return
-          }
-        }
-
-        readmeError.value = '暂无详情'
-      } else if (plugin.value.name) {
+      if (plugin.value.name) {
         const result = await window.ztools.internal.getPluginReadme(plugin.value.name)
         if (result.success && result.content) {
           readmeContent.value = result.content
@@ -313,38 +348,23 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
   })
 
   // 处理卸载
-  async function handleUninstall(emitFn: () => void): Promise<void> {
-    const confirmed = await confirm({
+  async function handleUninstall(emitFn: (options: PluginUninstallOptions) => void): Promise<void> {
+    const result = await confirmWithExtra({
       title: '删除插件',
       message: `确定要删除插件"${plugin.value.name}"吗？\n\n此操作将删除插件文件，无法恢复。`,
       type: 'danger',
+      extra: [
+        {
+          id: 'deleteData',
+          message: '同时删除插件数据',
+          defaultChecked: false
+        }
+      ],
       confirmText: '删除',
       cancelText: '取消'
     })
-    if (confirmed) {
-      emitFn()
-    }
-  }
-
-  function cmdKey(cmd: any): string {
-    if (cmd && typeof cmd === 'object') {
-      return cmd.label || cmd.text || cmd.name || ''
-    }
-    return String(cmd)
-  }
-
-  function normalizeCommand(cmd: any): any {
-    if (cmd && typeof cmd === 'object') {
-      return {
-        name: cmd.label || cmd.name,
-        text: cmd.label,
-        type: cmd.type,
-        match: cmd.match
-      }
-    }
-    return {
-      text: String(cmd),
-      type: 'text'
+    if (result.confirmed) {
+      emitFn({ deleteData: result.extra.deleteData === true })
     }
   }
 
@@ -465,7 +485,7 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
 
   // 生命周期
   onMounted(() => {
-    if (plugin.value.name || plugin.value.path) {
+    if (showDetail && plugin.value.name) {
       loadReadme()
     }
     if (plugin.value.installed && plugin.value.name) {
@@ -485,10 +505,25 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
   watch(
     () => plugin.value.name,
     () => {
+      if (showDetail && plugin.value.name) {
+        readmeContent.value = ''
+        readmeError.value = ''
+        loadReadme()
+      }
       if (plugin.value.installed && plugin.value.name) {
         loadPluginSettings()
       }
     }
+  )
+
+  watch(
+    availableTabs,
+    (tabs) => {
+      if (!tabs.some((tab) => tab.id === activeTab.value)) {
+        activeTab.value = tabs[0]?.id || 'detail'
+      }
+    },
+    { immediate: true }
   )
 
   watch(
@@ -508,11 +543,14 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
     isAutoKill,
     isAutoDetach,
     isAutoStart,
+    isMainPushEnabled,
+    pluginHasMainPush,
     currentPluginName,
     toggleSettingsDropdown,
     toggleAutoKill,
     toggleAutoDetach,
     toggleAutoStart,
+    toggleMainPushEnabled,
 
     // Tab 状态
     activeTab,
@@ -547,8 +585,6 @@ export function usePluginDetail(options: UsePluginDetailOptions) {
     handleUninstall,
 
     // 工具
-    cmdKey,
-    normalizeCommand,
     formatJsonData,
     formatDate,
     formatSize,

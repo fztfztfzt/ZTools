@@ -30,7 +30,8 @@ interface LastMatchState {
  * 应用管理API - 主程序专用
  */
 export class AppsAPI {
-  private static readonly APP_CACHE_VERSION = 3
+  // v4: macOS 扫描下钻一层以纳入浏览器 PWA（Chrome/Edge Apps.localized）以及 Python 安装子目录下的 IDLE 等
+  private static readonly APP_CACHE_VERSION = 4
   private static readonly APP_CACHE_VERSION_KEY = 'cached-commands-version'
   private mainWindow: Electron.BrowserWindow | null = null
   private pluginManager: PluginManager | null = null
@@ -39,11 +40,33 @@ export class AppsAPI {
   private isLocalAppSearchEnabled = true
   private cachedCommandsResult: { commands: any[]; regexCommands: any[]; plugins: any[] } | null =
     null
+  private afterFirstAppsReadyCallback: (() => void) | null = null
+  private hasNotifiedFirstAppsReady = false
   /** 由外部注入，用于在多屏场景下正确显示窗口（跟随光标所在屏幕） */
   private showWindowCallback?: () => void
 
   public setShowWindowCallback(callback: () => void): void {
     this.showWindowCallback = callback
+  }
+
+  public setAfterFirstAppsReadyCallback(callback: () => void): void {
+    this.afterFirstAppsReadyCallback = callback
+  }
+
+  private notifyFirstAppsReady(): void {
+    if (this.hasNotifiedFirstAppsReady || !this.afterFirstAppsReadyCallback) {
+      return
+    }
+
+    this.hasNotifiedFirstAppsReady = true
+    const callback = this.afterFirstAppsReadyCallback
+    setTimeout(() => {
+      try {
+        callback()
+      } catch (error) {
+        console.error('[Commands] 首次应用列表就绪后的回调执行失败:', error)
+      }
+    }, 0)
   }
 
   /**
@@ -172,7 +195,9 @@ export class AppsAPI {
     // 开发模式下强制重新扫描（方便调试）
     if (!app.isPackaged) {
       console.log('[Commands] 开发模式：跳过缓存，重新扫描应用...')
-      return await this.scanAndCacheApps()
+      const apps = await this.scanAndCacheApps()
+      this.notifyFirstAppsReady()
+      return apps
     }
 
     // 尝试从数据库缓存读取
@@ -202,6 +227,7 @@ export class AppsAPI {
           console.log('[Commands] 检测到旧格式图标缓存，将重新扫描并更新为 ztools-icon 协议...')
         } else {
           console.log(`从缓存读取到 ${cachedApps.length} 个应用`)
+          this.notifyFirstAppsReady()
           return cachedApps
         }
       }
@@ -211,7 +237,9 @@ export class AppsAPI {
 
     // 缓存不存在，执行扫描
     console.log('[Commands] 缓存不存在，开始扫描应用...')
-    return await this.scanAndCacheApps()
+    const apps = await this.scanAndCacheApps()
+    this.notifyFirstAppsReady()
+    return apps
   }
 
   /**
@@ -304,7 +332,7 @@ export class AppsAPI {
     let shouldAutoDetach = false
     if (pluginConfig && effectiveName) {
       try {
-        const autoDetachPlugins: string[] = databaseAPI.dbGet('autoDetachPlugin') || []
+        const autoDetachPlugins: string[] = databaseAPI.dbGet('auto-detach-plugin') || []
         if (Array.isArray(autoDetachPlugins) && autoDetachPlugins.includes(effectiveName)) {
           shouldAutoDetach = true
           console.log(`插件 ${effectiveName} 配置为自动分离，直接在独立窗口中创建`)
@@ -491,11 +519,13 @@ export class AppsAPI {
         this.mainWindow?.hide()
       } else {
         // 直接启动（app / system-setting / local-shortcut / UWP / 协议链接）
-        // 检查是否为本地启动项（需要 shell.openPath 而非 launchApp）
+        // 本地应用走统一启动器，文件和文件夹继续使用 shell.openPath。
         const localShortcuts = databaseAPI.dbGet('local-shortcuts')
-        const isLocalShortcut = localShortcuts?.some((s: any) => s.path === appPath)
+        const localShortcut = Array.isArray(localShortcuts)
+          ? localShortcuts.find((shortcut: any) => shortcut.path === appPath)
+          : undefined
 
-        if (isLocalShortcut) {
+        if (localShortcut && !(process.platform === 'win32' && localShortcut.type === 'app')) {
           const result = await shell.openPath(appPath)
           if (result) {
             console.error('[Commands] 打开本地启动项失败:', result)
@@ -507,7 +537,7 @@ export class AppsAPI {
         }
 
         // 添加到历史记录
-        this.addToHistory({ path: appPath, type: 'app', name, cmdType: 'text' })
+        this.addToHistory({ path: appPath, type: type || 'app', name, cmdType: 'text' })
 
         // 隐藏当前插件视图（如果有）
         this.pluginManager?.hidePluginView()
@@ -566,7 +596,7 @@ export class AppsAPI {
       console.log(`[Commands] 以管理员身份启动: ${appPath}`)
 
       // 添加到历史记录
-      this.addToHistory({ path: appPath, type: 'app', name, cmdType: 'text' })
+      this.addToHistory({ path: appPath, type: 'direct', name, cmdType: 'text' })
 
       // 隐藏当前插件视图（如果有）
       this.pluginManager?.hidePluginView()
@@ -584,7 +614,7 @@ export class AppsAPI {
    */
   private async addToHistory(options: {
     path: string
-    type?: 'app' | 'plugin' | 'builtin' | 'file'
+    type?: 'app' | 'direct' | 'plugin' | 'builtin' | 'file'
     featureCode?: string
     param?: any
     name?: string // cmd 名称（用于历史记录显示）
@@ -666,11 +696,14 @@ export class AppsAPI {
         if (app) {
           appInfo = {
             name: cmdName || app.name, // 优先使用传入的 cmd 名称
+            originalName: app.name,
             path: app.path,
             icon: app.icon,
             pinyin: app.pinyin,
             pinyinAbbr: app.pinyinAbbr,
-            type: 'app'
+            type: 'direct',
+            subType: 'app',
+            cmdType: cmdType || 'text'
           }
         } else {
           // 如果不是普通应用，尝试从系统设置中查找
@@ -716,10 +749,12 @@ export class AppsAPI {
       const history: any[] = databaseAPI.dbGet('command-history') || []
 
       // 查找是否已存在（非插件类型需要同时匹配 name 和 path，支持同路径不同名应用）
+      const historyMatchType =
+        appInfo.type === 'direct' && appInfo.subType === 'app' ? 'app' : appInfo.type
       const existingIndex = findCommandIndex(
         history,
         appPath,
-        type,
+        historyMatchType,
         featureCode,
         appInfo.pluginName || appInfo.name
       )
@@ -732,8 +767,12 @@ export class AppsAPI {
         history[existingIndex].path = appInfo.path
         history[existingIndex].name = appInfo.name
         history[existingIndex].icon = appInfo.icon
+        history[existingIndex].type = appInfo.type
+        history[existingIndex].subType = appInfo.subType
+        history[existingIndex].cmdType = appInfo.cmdType
         history[existingIndex].pluginName = appInfo.pluginName
         history[existingIndex].pluginExplain = appInfo.pluginExplain
+        history[existingIndex].originalName = appInfo.originalName
       } else {
         // 新记录
         history.push({
@@ -899,8 +938,13 @@ export class AppsAPI {
     try {
       const pinnedApps: any[] = databaseAPI.dbGet('pinned-commands') || []
 
+      const isDirectApp = app.type === 'direct' && app.subType === 'app'
+      const persistedName = isDirectApp ? app.persistedName || app.name : undefined
+      const matchName =
+        app.type === 'plugin' ? app.pluginName || app.name : persistedName || app.name
+
       // 检查是否已固定（非插件类型需要同时匹配 name 和 path，支持同路径不同名应用）
-      const exists = hasCommand(pinnedApps, app.path, app.featureCode, app.pluginName || app.name)
+      const exists = hasCommand(pinnedApps, app.path, app.featureCode, matchName)
 
       if (exists) {
         console.log('[Commands] 应用已固定:', app.path)
@@ -909,15 +953,19 @@ export class AppsAPI {
 
       // 添加到固定列表
       pinnedApps.push({
-        name: app.name,
+        name: persistedName || app.name,
         path: app.path,
         icon: app.icon,
         type: app.type,
+        subType: app.subType,
         featureCode: app.featureCode,
         pluginExplain: app.pluginExplain,
         pinyin: app.pinyin,
         pinyinAbbr: app.pinyinAbbr,
-        pluginName: app.pluginName
+        pluginName: app.pluginName,
+        cmdType: app.cmdType,
+        originalName: app.originalName,
+        persistedName: app.persistedName
       })
 
       databaseAPI.dbPut('pinned-commands', pinnedApps)
@@ -955,17 +1003,24 @@ export class AppsAPI {
   private updatePinnedOrder(newOrder: any[]): void {
     try {
       // 清理数据，只保存必要字段
-      const cleanData = newOrder.map((app) => ({
-        name: app.name,
-        path: app.path,
-        icon: app.icon,
-        type: app.type,
-        featureCode: app.featureCode,
-        pluginExplain: app.pluginExplain,
-        pinyin: app.pinyin,
-        pinyinAbbr: app.pinyinAbbr,
-        pluginName: app.pluginName
-      }))
+      const cleanData = newOrder.map((app) => {
+        const isDirectApp = app.type === 'direct' && app.subType === 'app'
+        return {
+          name: isDirectApp ? app.persistedName || app.name : app.name,
+          path: app.path,
+          icon: app.icon,
+          type: app.type,
+          subType: app.subType,
+          featureCode: app.featureCode,
+          pluginExplain: app.pluginExplain,
+          pinyin: app.pinyin,
+          pinyinAbbr: app.pinyinAbbr,
+          pluginName: app.pluginName,
+          cmdType: app.cmdType,
+          originalName: app.originalName,
+          persistedName: app.persistedName
+        }
+      })
 
       databaseAPI.dbPut('pinned-commands', cleanData)
       console.log('[Commands] 固定列表顺序已更新')
@@ -1114,6 +1169,12 @@ export class AppsAPI {
               })
             } else if (typeof cmd === 'object') {
               // 匹配指令
+              const matchCmd = {
+                ...cmd,
+                type: cmd.type,
+                match: cmd.match ?? cmd.regex ?? ''
+              }
+
               regexCommands.push({
                 name: cmd.label || feature.explain || '',
                 path: plugin.path,
@@ -1124,10 +1185,7 @@ export class AppsAPI {
                 pluginTitle: plugin.title,
                 pluginExplain: feature.explain,
                 cmdType: cmd.type,
-                matchCmd: {
-                  type: cmd.type,
-                  match: cmd.match || cmd.regex || ''
-                }
+                matchCmd
               })
             }
           }

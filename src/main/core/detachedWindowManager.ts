@@ -1,5 +1,4 @@
 import { app, BrowserWindow, ipcMain, Menu, WebContentsView } from 'electron'
-import path from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
 import { v4 as uuidv4 } from 'uuid'
 import databaseAPI from '../api/shared/database'
@@ -11,9 +10,7 @@ import { WINDOW_WIDTH } from '../common/constants'
 import { registerExternalLinkInterceptor } from '../managers/pluginManager'
 import pluginWindowManager from './pluginWindowManager'
 import { getDetachedWindowSizeKey } from '../../shared/pluginRuntimeNamespace'
-
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
+import { getPreloadPath, getRendererPath } from '../utils/appBundlePath'
 
 export const DETACHED_TITLEBAR_HEIGHT = 52
 const MIN_WINDOW_WIDTH = 400
@@ -34,6 +31,14 @@ interface DetachedWindowInfo {
   savedFocusTarget: 'titlebar' | 'plugin' // 窗口失焦时快照的焦点状态
 }
 
+export interface DetachedPluginUpgradeSnapshot {
+  windowId: string
+  pluginName: string
+  pluginPath: string
+  width: number
+  viewHeight: number
+}
+
 /**
  * 分离窗口管理器 - 专门管理从主窗口分离出来的插件窗口
  */
@@ -41,6 +46,7 @@ class DetachedWindowManager {
   private detachedWindowMap: Map<string, DetachedWindowInfo> = new Map()
   private resizeSaveTimers: Map<string, NodeJS.Timeout> = new Map()
   private lastSavedSizeByPlugin: Map<string, { width: number; height: number }> = new Map()
+  private suppressedSizePersistenceWindows = new Set<string>()
 
   /**
    * 应用窗口材质（Windows 11）
@@ -76,7 +82,7 @@ class DetachedWindowManager {
         return
       }
 
-      const existing = databaseAPI.dbGet('detachedWindowSizes') || {}
+      const existing = databaseAPI.dbGet('detached-window-sizes') || {}
       const next = {
         ...(typeof existing === 'object' && existing !== null ? existing : {}),
         [sizeKey]: {
@@ -85,7 +91,7 @@ class DetachedWindowManager {
         }
       }
 
-      databaseAPI.dbPut('detachedWindowSizes', next)
+      databaseAPI.dbPut('detached-window-sizes', next)
       this.lastSavedSizeByPlugin.set(sizeKey, {
         width: normalizedWidth,
         height: normalizedHeight
@@ -156,7 +162,7 @@ class DetachedWindowManager {
         minHeight: 52,
         hasShadow: true, // 启用窗口阴影（可调整为 false 来移除阴影）
         webPreferences: {
-          preload: path.join(__dirname, '../preload/index.js'),
+          preload: getPreloadPath(),
           backgroundThrottling: false, // 窗口最小化时是否继续动画和定时器
           contextIsolation: true, // 启用上下文隔离
           nodeIntegration: false, // 渲染进程禁止直接使用 Node
@@ -173,6 +179,16 @@ class DetachedWindowManager {
       // Windows 系统配置（与主窗口保持一致）
       else if (isWindows) {
         windowConfig.backgroundColor = '#00000000' // 完全透明，让 Mica 材质显示
+        // 设置插件窗口独立图标
+        if (options.logo) {
+          try {
+            windowConfig.icon = options.logo.startsWith('file:')
+              ? fileURLToPath(options.logo)
+              : options.logo
+          } catch (error) {
+            console.warn('[DetachedWindow] 设置窗口图标失败:', error)
+          }
+        }
       }
 
       const win = new BrowserWindow(windowConfig)
@@ -180,13 +196,17 @@ class DetachedWindowManager {
       // Windows 11 应用窗口材质（与主窗口保持一致）
       if (isWindows) {
         this.applyWindowMaterial(win)
+        // 设置插件窗口ID，避免任务栏窗口合并
+        win.setAppDetails({
+          appId: 'ZTools.' + pluginName
+        })
       }
 
       // 窗口直接加载标题栏 HTML
       const titlebarUrl =
         process.env.NODE_ENV === 'development'
           ? 'http://localhost:5174/detached-titlebar.html'
-          : pathToFileURL(path.join(__dirname, '../../out/renderer/detached-titlebar.html')).href
+          : pathToFileURL(getRendererPath('detached-titlebar.html')).href
 
       win.loadURL(titlebarUrl)
 
@@ -248,13 +268,15 @@ class DetachedWindowManager {
             height: newBounds.height - DETACHED_TITLEBAR_HEIGHT
           })
 
-          // 持久化用户调整后的窗口尺寸（按插件名记录）
-          this.schedulePersistWindowSize(
-            windowId,
-            pluginName,
-            newBounds.width,
-            newBounds.height - DETACHED_TITLEBAR_HEIGHT
-          )
+          // 升级期间的 0 高度是临时状态，不得覆盖用户保存的窗口尺寸。
+          if (!this.suppressedSizePersistenceWindows.has(windowId)) {
+            this.schedulePersistWindowSize(
+              windowId,
+              pluginName,
+              newBounds.width,
+              newBounds.height - DETACHED_TITLEBAR_HEIGHT
+            )
+          }
         }
       })
 
@@ -274,6 +296,7 @@ class DetachedWindowManager {
       // 监听窗口关闭
       win.on('closed', () => {
         this.detachedWindowMap.delete(windowId)
+        this.suppressedSizePersistenceWindows.delete(windowId)
         const timer = this.resizeSaveTimers.get(windowId)
         if (timer) {
           clearTimeout(timer)
@@ -477,6 +500,9 @@ class DetachedWindowManager {
     for (const windowInfo of this.detachedWindowMap.values()) {
       if (windowInfo.pluginPath === pluginPath && !windowInfo.window.isDestroyed()) {
         if (windowInfo.window.isMinimized()) windowInfo.window.restore()
+        // fix: macOS 上分离窗口即使已经是显示状态，也可能被其他 App/window 完全盖住，
+        // 单独 focus() 不一定能提升窗口层级，所以先 show() 再 focus()，确保重入插件时窗口前置。
+        if (process.platform === 'darwin') windowInfo.window.show()
         windowInfo.window.focus()
         return true
       }
@@ -494,6 +520,83 @@ class DetachedWindowManager {
       }
     }
     return null
+  }
+
+  /**
+   * 保存指定独立窗口的尺寸，并将插件内容区收起到 0 高度等待升级。
+   * @param pluginName 需要升级的插件名称
+   * @param pluginPath 当前插件物理路径
+   * @param webContents 发起升级的独立标题栏 WebContents
+   * @returns 独立窗口升级快照；调用来源或插件不匹配时返回 null
+   */
+  public collapsePluginForUpgrade(
+    pluginName: string,
+    pluginPath: string,
+    webContents: Electron.WebContents
+  ): DetachedPluginUpgradeSnapshot | null {
+    for (const [windowId, info] of this.detachedWindowMap.entries()) {
+      if (
+        info.window.isDestroyed() ||
+        info.window.webContents.id !== webContents.id ||
+        info.pluginName !== pluginName ||
+        info.pluginPath !== pluginPath
+      ) {
+        continue
+      }
+
+      // 先保存真实内容尺寸，再抑制升级收起动作触发的尺寸持久化。
+      const bounds = info.window.getContentBounds()
+      const snapshot: DetachedPluginUpgradeSnapshot = {
+        windowId,
+        pluginName,
+        pluginPath,
+        width: bounds.width,
+        viewHeight: Math.max(0, bounds.height - DETACHED_TITLEBAR_HEIGHT)
+      }
+      this.suppressedSizePersistenceWindows.add(windowId)
+
+      // 保留标题栏及升级进度，隐藏即将被替换的插件内容。
+      info.view.setBounds({
+        x: 0,
+        y: DETACHED_TITLEBAR_HEIGHT,
+        width: bounds.width,
+        height: 0
+      })
+      info.window.setContentSize(bounds.width, DETACHED_TITLEBAR_HEIGHT)
+      return snapshot
+    }
+
+    return null
+  }
+
+  /**
+   * 在升级失败且旧独立窗口仍存活时恢复原插件内容高度。
+   * @param snapshot 升级开始前保存的独立窗口快照
+   * @returns 是否成功恢复原独立窗口
+   */
+  public restorePluginAfterFailedUpgrade(snapshot: DetachedPluginUpgradeSnapshot): boolean {
+    const info = this.detachedWindowMap.get(snapshot.windowId)
+    if (
+      !info ||
+      info.window.isDestroyed() ||
+      info.pluginName !== snapshot.pluginName ||
+      info.pluginPath !== snapshot.pluginPath
+    ) {
+      return false
+    }
+
+    // 恢复前解除持久化抑制，让原始尺寸继续作为用户窗口尺寸保存。
+    this.suppressedSizePersistenceWindows.delete(snapshot.windowId)
+    info.window.setContentSize(snapshot.width, snapshot.viewHeight + DETACHED_TITLEBAR_HEIGHT)
+    info.view.setBounds({
+      x: 0,
+      y: DETACHED_TITLEBAR_HEIGHT,
+      width: snapshot.width,
+      height: snapshot.viewHeight
+    })
+    info.window.show()
+    info.window.focus()
+    return true
   }
 
   /**
@@ -656,6 +759,25 @@ class DetachedWindowManager {
         console.error(`[DetachedWindow] 广播消息到分离窗口 ${windowId} 失败:`, error)
       }
     }
+  }
+
+  /**
+   * 在所有分离窗口的插件内容页面中执行主题更新脚本。
+   * @param script 要在插件页面主世界执行的 JavaScript。
+   * @returns 所有插件页面完成执行后的 Promise。
+   */
+  public async executeJavaScriptOnPluginViews(script: string): Promise<void> {
+    const tasks: Promise<unknown>[] = []
+    // 只操作插件内容视图，不修改分离窗口的宿主标题栏页面。
+    for (const info of this.detachedWindowMap.values()) {
+      if (!info.view.webContents.isDestroyed()) {
+        // 捕获窗口销毁竞态导致的同步异常，避免主题广播被单个窗口中断。
+        tasks.push(
+          Promise.resolve().then(() => info.view.webContents.executeJavaScript(script, true))
+        )
+      }
+    }
+    await Promise.allSettled(tasks)
   }
 }
 

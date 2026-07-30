@@ -1,17 +1,43 @@
-import { exec, spawn } from 'child_process'
+import { exec } from 'child_process'
+import os from 'os'
 import type { PluginManager } from '../../managers/pluginManager'
 import { BrowserWindow, clipboard, nativeImage, Notification, shell } from 'electron'
 import { promisify } from 'util'
 import { GLOBAL_SCROLLBAR_CSS } from '../../core/globalStyles'
 import { screenCapture } from '../../core/screenCapture'
 import windowManager from '../../managers/windowManager'
-import webSearchAPI from './webSearch'
 import databaseAPI from '../shared/database'
+import * as terminalLauncher from '../../utils/terminalLauncher'
 import { ColorPicker } from '../../core/native/index.js'
+import { getExplorerFolderPathFromWindow } from '../../utils/common'
 
 interface SystemCommandContext {
   mainWindow: Electron.BrowserWindow | null
   pluginManager: PluginManager | null
+}
+
+function getSingleFilePathParam(param: any): string | undefined {
+  if (param?.type !== 'files' || !Array.isArray(param.payload) || param.payload.length !== 1) {
+    return undefined
+  }
+
+  return typeof param.payload[0]?.path === 'string' ? param.payload[0].path : undefined
+}
+
+/**
+ * Windows 窗口信息类型
+ */
+interface WindowsWindowInfo {
+  hwnd?: number
+  className?: string
+}
+
+/**
+ * 获取 Windows 资源管理器当前文件夹路径
+ * 支持标准 Explorer 窗口（通过 COM）和桌面窗口（回退到桌面路径）
+ */
+export function getWindowsExplorerPath(windowInfo: WindowsWindowInfo): string | null {
+  return getExplorerFolderPathFromWindow(windowInfo, 'SystemCmd')
 }
 
 /**
@@ -91,23 +117,26 @@ export async function executeSystemCommand(
 
     case 'search':
     case 'bing-search':
-      // 旧的硬编码搜索已迁移到网页快开，保留向后兼容
+      // 旧的硬编码搜索指令，保留向后兼容
       if (command === 'search') {
-        return handleWebSearch(ctx, param, 'https://www.baidu.com/s?wd={q}', '百度搜索')
+        return handleTemplateSearch(ctx, param, 'https://www.baidu.com/s?wd={q}', '百度搜索')
       }
-      return handleWebSearch(ctx, param, 'https://www.bing.com/search?q={q}', '必应搜索')
+      return handleTemplateSearch(ctx, param, 'https://www.bing.com/search?q={q}', '必应搜索')
 
     case 'open-url':
       return handleOpenUrl(ctx, param)
+
+    case 'open-folder':
+      return handleOpenFolder(ctx, param)
 
     case 'window-info':
       return handleWindowInfo(ctx)
 
     case 'copy-path':
-      return handleCopyPath(ctx, execAsync)
+      return handleCopyPath(ctx, execAsync, param)
 
     case 'open-terminal':
-      return handleOpenTerminal(ctx, execAsync)
+      return handleOpenTerminal(ctx, execAsync, param)
 
     case 'color-picker':
       return handleColorPicker(ctx)
@@ -119,10 +148,6 @@ export async function executeSystemCommand(
       return handleAddToWakeupBlacklist(ctx)
 
     default:
-      // 处理网页快开搜索引擎 (web-search-{id})
-      if (command.startsWith('web-search-')) {
-        return handleDynamicWebSearch(ctx, param, command)
-      }
       return { success: false, error: `Unknown system command: ${command}` }
   }
 
@@ -177,7 +202,7 @@ function handleClearHistory(ctx: SystemCommandContext): any {
   }
 }
 
-async function handleWebSearch(
+async function handleTemplateSearch(
   ctx: SystemCommandContext,
   param: any,
   urlTemplate: string,
@@ -193,19 +218,6 @@ async function handleWebSearch(
     return { success: true }
   }
   return { success: false, error: '缺少搜索关键词' }
-}
-
-async function handleDynamicWebSearch(
-  ctx: SystemCommandContext,
-  param: any,
-  featureCode: string
-): Promise<any> {
-  console.log('[SystemCmd] 执行网页快开搜索:', featureCode, param)
-  const engine = await webSearchAPI.getEngineByFeatureCode(featureCode)
-  if (!engine) {
-    return { success: false, error: '未找到搜索引擎配置' }
-  }
-  return handleWebSearch(ctx, param, engine.url, engine.name)
 }
 
 async function handleScreenshot(ctx: SystemCommandContext): Promise<any> {
@@ -375,13 +387,36 @@ function handleWindowInfo(ctx: SystemCommandContext): any {
 
 async function handleCopyPath(
   ctx: SystemCommandContext,
-  execAsync: (cmd: string) => Promise<{ stdout: string; stderr: string }>
+  execAsync: (cmd: string) => Promise<{ stdout: string; stderr: string }>,
+  param?: any
 ): Promise<any> {
-  console.log('[SystemCmd] 执行复制路径')
-  const previousWindow = windowManager.getPreviousActiveWindow()
+  const filePath = getSingleFilePathParam(param)
+  console.log('[SystemCmd] 执行复制路径', filePath ? `(剪贴板文件: ${filePath})` : '(从窗口获取)')
 
-  if (!previousWindow) {
+  if (filePath) {
+    clipboard.writeText(filePath)
+    console.log('[SystemCmd] 已复制路径:', filePath)
+    ctx.mainWindow?.hide()
+    return { success: true, path: filePath }
+  }
+
+  const windowInfo =
+    (param?.type === 'window' && param?.payload) || windowManager.getPreviousActiveWindow()
+
+  if (!windowInfo) {
     return { success: false, error: '无法获取当前窗口信息' }
+  }
+
+  if (process.platform === 'win32') {
+    const folderPath = getWindowsExplorerPath(windowInfo as WindowsWindowInfo)
+    if (!folderPath) {
+      return { success: false, error: '未读取到当前 "文件资源管理器" 窗口目录' }
+    }
+
+    clipboard.writeText(folderPath)
+    console.log('[SystemCmd] 已复制路径:', folderPath)
+    ctx.mainWindow?.hide()
+    return { success: true, path: folderPath }
   }
 
   if (process.platform === 'darwin') {
@@ -409,83 +444,119 @@ async function handleCopyPath(
   return { success: false, error: `不支持的平台: ${process.platform}` }
 }
 
+/**
+ * 从窗口信息获取 macOS 访达当前目录路径
+ */
+async function getMacFinderPath(
+  execAsync: (cmd: string) => Promise<{ stdout: string; stderr: string }>
+): Promise<string> {
+  const script = `
+    tell application "Finder"
+      if (count of Finder windows) is 0 then
+        return POSIX path of (desktop as alias)
+      else
+        return POSIX path of (target of front window as alias)
+      end if
+    end tell
+  `
+  const { stdout } = await execAsync(`osascript -e '${script}'`)
+  return stdout.trim()
+}
+
 async function handleOpenTerminal(
   ctx: SystemCommandContext,
-  execAsync: (cmd: string) => Promise<{ stdout: string; stderr: string }>
+  execAsync: (cmd: string) => Promise<{ stdout: string; stderr: string }>,
+  param?: any
 ): Promise<any> {
-  console.log('[SystemCmd] 执行在终端打开')
-  const previousWindow = windowManager.getPreviousActiveWindow()
+  const folderPath = getSingleFilePathParam(param)
+  console.log(
+    '[SystemCmd] 执行在终端打开',
+    folderPath ? `(剪贴板文件夹: ${folderPath})` : '(从窗口获取)'
+  )
 
-  if (!previousWindow) {
-    return { success: false, error: '无法获取当前窗口信息' }
-  }
+  try {
+    let targetPath: string | null = folderPath ?? null
 
-  if (process.platform === 'darwin') {
-    try {
-      const script = `
-      tell application "Finder"
-        if (count of Finder windows) is 0 then
-          set folderPath to POSIX path of (desktop as alias)
-        else
-          set folderPath to POSIX path of (target of front window as alias)
-        end if
-      end tell
-
-      tell application "Terminal"
-        activate
-        do script "cd " & quoted form of folderPath
-      end tell
-    `
-      await execAsync(`osascript -e '${script}'`)
-      console.log('[SystemCmd] 已在终端打开')
-      ctx.mainWindow?.hide()
-      return { success: true }
-    } catch (error) {
-      console.error('[SystemCmd] 在终端打开失败:', error)
-      return { success: false, error: String(error) }
-    }
-  } else if (process.platform === 'linux') {
-    try {
-      // 获取当前用户主目录作为默认路径
-      const folderPath = require('os').homedir()
-
-      // 依次尝试常用的终端启动方式，由于 spawn 不会像 exec 那样容易受到注入攻击
-      // 我们通过尝试启动不同的进程来实现兼容性
-      const tryLaunch = (cmd: string, args: string[]) => {
-        return new Promise<boolean>((resolve) => {
-          const child = spawn(cmd, args, { detached: true, stdio: 'ignore' })
-          child.on('error', () => resolve(false))
-          // 只要进程成功启动（没有立即触发 error 且 pid 存在），就认为成功
-          if (child.pid) {
-            child.unref()
-            resolve(true)
-          }
-        })
+    // 如果没有提供路径，从窗口获取
+    if (!targetPath) {
+      const windowInfo =
+        (param?.type === 'window' && param?.payload) || windowManager.getPreviousActiveWindow()
+      if (!windowInfo) {
+        return { success: false, error: '无法获取当前窗口信息' }
       }
 
-      const launched =
-        (await tryLaunch('exo-open', [
-          '--launch',
-          'TerminalEmulator',
-          '--working-directory',
-          folderPath
-        ])) ||
-        (await tryLaunch('gnome-terminal', [`--working-directory=${folderPath}`])) ||
-        (await tryLaunch('xterm', ['-cd', folderPath]))
-
-      if (!launched) {
-        throw new Error('Could not find a supported terminal emulator')
+      if (process.platform === 'darwin') {
+        targetPath = await getMacFinderPath(execAsync)
+      } else if (process.platform === 'win32') {
+        targetPath = getWindowsExplorerPath(windowInfo as WindowsWindowInfo)
+        if (!targetPath) {
+          return { success: false, error: '无法获取资源管理器路径' }
+        }
+      } else if (process.platform === 'linux') {
+        // linux获取当前目录路径的方式待定，先写home目录
+        targetPath = os.homedir()
       }
-
-      console.log('[SystemCmd] 已在终端打开')
-      ctx.mainWindow?.hide()
-      return { success: true }
-    } catch (error) {
-      console.error('[SystemCmd] 在终端打开失败:', error)
-      return { success: false, error: String(error) }
     }
+
+    if (!targetPath) {
+      return { success: false, error: '无法确定目标路径' }
+    }
+
+    // 打开终端（统一走 terminalLauncher，按用户配置分发）
+    const launched = await terminalLauncher.openInTerminal(targetPath)
+    if (!launched) {
+      return { success: false, error: '无法启动终端' }
+    }
+
+    console.log('[SystemCmd] 已在终端打开:', targetPath)
+    ctx.mainWindow?.webContents.send('app-launched')
+    ctx.mainWindow?.hide()
+    return { success: true }
+  } catch (error) {
+    console.error('[SystemCmd] 在终端打开失败:', error)
+    return { success: false, error: String(error) }
   }
-  return { success: false, error: `不支持的平台: ${process.platform}` }
+}
+
+async function handleOpenFolder(ctx: SystemCommandContext, param: any): Promise<any> {
+  console.log('[SystemCmd] 前往文件夹:', param)
+  if (!param?.payload) {
+    return { success: false, error: '缺少路径' }
+  }
+
+  let targetPath: string = param.payload.trim()
+
+  // 展开 ~ 为用户主目录
+  if (targetPath.startsWith('~')) {
+    const os = await import('os')
+    targetPath = os.homedir() + targetPath.slice(1)
+  }
+
+  const fs = await import('fs')
+  let stat: import('fs').Stats | null = null
+  try {
+    stat = fs.statSync(targetPath)
+  } catch {
+    // 路径不存在，仍尝试 openPath（让系统报错）
+  }
+
+  if (stat && stat.isFile()) {
+    // 是文件：在 Finder/Explorer 中高亮显示文件
+    shell.showItemInFolder(targetPath)
+    ctx.mainWindow?.webContents.send('app-launched')
+    ctx.mainWindow?.hide()
+    return { success: true }
+  }
+
+  const errorMessage = await shell.openPath(targetPath)
+  if (errorMessage) {
+    console.error('[SystemCmd] 前往文件夹失败:', errorMessage)
+    return { success: false, error: errorMessage }
+  }
+
+  ctx.mainWindow?.webContents.send('app-launched')
+  ctx.mainWindow?.hide()
+  return { success: true }
 }
 
 function handleColorPicker(ctx: SystemCommandContext): Promise<any> {
@@ -527,23 +598,25 @@ function handleAddToWakeupBlacklist(ctx: SystemCommandContext): any {
   const blacklist: Array<{ app: string; bundleId?: string; label?: string }> =
     settings.wakeupBlacklist ?? []
 
+  const appName = winInfo.app
+
   // 去重：macOS 按 bundleId，Windows 按 app 名称
   const isDuplicate =
     process.platform === 'darwin' && winInfo.bundleId
       ? blacklist.some((item) => item.bundleId === winInfo.bundleId)
-      : blacklist.some((item) => item.app.toLowerCase() === winInfo.app.toLowerCase())
+      : blacklist.some((item) => item.app.toLowerCase() === appName.toLowerCase())
 
   if (isDuplicate) {
     ctx.mainWindow?.hide()
     if (Notification.isSupported()) {
-      new Notification({ title: 'ZTools', body: `${winInfo.app} 已在唤醒黑名单中` }).show()
+      new Notification({ title: 'ZTools', body: `${appName} 已在唤醒黑名单中` }).show()
     }
     return { success: false, error: '该应用已在唤醒黑名单中' }
   }
 
-  const label = winInfo.app.replace(/\.(exe|app)$/i, '')
+  const label = appName.replace(/\.(exe|app)$/i, '')
   blacklist.push({
-    app: winInfo.app,
+    app: appName,
     bundleId: winInfo.bundleId,
     label
   })

@@ -9,14 +9,17 @@ import {
   screen,
   Tray
 } from 'electron'
-import path from 'path'
+import { getPreloadPath, getRendererPath } from '../utils/appBundlePath'
 // import trayIconLight from '../../../resources/icons/trayTemplate@2x-light.png?asset'
 import trayIcon from '../../../resources/icons/trayTemplate@2x.png?asset'
 import windowsIcon from '../../../resources/icons/windows-icon.png?asset'
 
 import api from '../api'
 import databaseAPI from '../api/shared/database'
+import dndManager from '../core/dndManager.js'
 import doubleTapManager from '../core/doubleTapManager.js'
+import globalInputManager from '../core/globalInputManager.js'
+import { WindowManager as NativeWindowManager } from '../core/native/index.js'
 import clipboardManager from './clipboardManager'
 
 import { WINDOW_DEFAULT_HEIGHT, WINDOW_INITIAL_HEIGHT, WINDOW_WIDTH } from '../common/constants'
@@ -27,6 +30,8 @@ import pluginManager from './pluginManager'
 
 // 窗口材质类型
 type WindowMaterial = 'mica' | 'acrylic' | 'none'
+const WINDOW_BLUR_DRAG_INPUT_CONSUMER = 'window-blur-drag'
+const DEFAULT_MODAL_DIALOG_BLUR_HIDE_RELEASE_DELAY_MS = 500
 
 /**
  * 应用快捷键触发时携带的文件输入
@@ -61,7 +66,10 @@ class WindowManager {
   private static readonly MODIFIER_NAMES = ['Command', 'Ctrl', 'Alt', 'Option', 'Shift']
   private isQuitting = false // 是否正在退出应用
   private previousActiveWindow: {
-    app: string
+    app?: string
+    platform?: 'win32' | 'darwin'
+    kind?: 'windows-explorer' | 'windows-file-dialog' | 'mac-finder' | 'mac-file-dialog'
+    preciseTarget?: boolean
     bundleId?: string
     pid?: number
     title?: string
@@ -70,16 +78,39 @@ class WindowManager {
     width?: number
     height?: number
     appPath?: string
+    className?: string
+    hwnd?: number
+    windowId?: number
+    finderId?: number
+    path?: string
+    url?: string
+    axRole?: string
+    axSubrole?: string
   } | null = null // 打开应用前激活的窗口
   // private _shouldRestoreFocus = true // TODO: 是否在隐藏窗口时恢复焦点（待实现）
   private windowPositionsByDisplay: Record<number, { x: number; y: number }> = {}
   private autoBackToSearchTimer: NodeJS.Timeout | null = null // 自动返回搜索定时器
   private autoBackToSearchConfig: string = 'never' // 自动返回搜索配置
+  private windowPositionStrategy: string = 'remember' // 窗口呼出位置策略
   private lastFocusTarget: 'mainWindow' | 'plugin' | null = null // 窗口隐藏前的焦点状态
   private isRestoringFocus: boolean = false // 是否正在恢复焦点状态（防止 focus 事件监听器干扰）
   private suppressBlurHide: boolean = false // 临时抑制 blur 事件隐藏窗口（文件关联打开等场景）
+  // 原生模态对话框关闭前后可能发出排队的 blur/mouseup 事件。
+  private modalDialogBlurHideSuppressed: boolean = false
+  private modalDialogBlurHideReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  private modalDialogBlurHideSuppressionDepth: number = 0
   private lastBlurHideTime: number = 0 // blur 导致隐藏窗口的时间戳（用于解决托盘点击竞态）
   private blurHideTimer: ReturnType<typeof setTimeout> | null = null // Linux blur 延迟隐藏定时器
+  // Double-tap 唤醒窗口时，Windows 可能紧跟一个短暂 blur；这两个 timer 用于跳过误关闭并补一次焦点。
+  private doubleTapFocusTimer: ReturnType<typeof setTimeout> | null = null
+  private windowsHotkeyFocusTimer: ReturnType<typeof setTimeout> | null = null
+  private transientBlurSuppressTimer: ReturnType<typeof setTimeout> | null = null
+  private transientBlurSuppressUntil: number = 0 // 瞬时 blur 抑制截止时间戳，取最长值避免提前释放
+  // 全局左键状态用于区分“点击外部关闭”和“从外部拖文件进窗口”。拖拽时 blur 先挂起，等 mouseup 再判断。
+  private leftMouseDown: boolean = false // 全局左键是否按下，用于拖拽时延迟 blur 隐藏
+  private pendingBlurHideOnMouseUp: boolean = false // blur 时左键按下，等待 mouseup 再决定是否隐藏
+  private pendingBlurHideTimer: ReturnType<typeof setTimeout> | null = null // mouseup 兜底定时器
+  private mouseStateTrackingStarted: boolean = false
   private appShortcuts: Map<string, string> = new Map() // 应用快捷键映射表 (快捷键 -> 目标指令)
   private wakeupBlacklist: Array<{ app: string; bundleId?: string; label?: string }> = [] // 唤醒黑名单
   private onThemeInfoChanged: (() => void) | null = null // 主题信息变更回调钩子
@@ -104,6 +135,160 @@ class WindowManager {
    */
   public notifyBackToSearch(): void {
     this.mainWindow?.webContents.send('back-to-search')
+  }
+
+  private isLeftMouseButton(button: unknown): boolean {
+    return Number(button) === 1
+  }
+
+  private isPointInsideMainWindow(point: { x: number; y: number }): boolean {
+    if (!this.mainWindow) return false
+
+    const bounds = this.mainWindow.getBounds()
+    return (
+      point.x >= bounds.x &&
+      point.x <= bounds.x + bounds.width &&
+      point.y >= bounds.y &&
+      point.y <= bounds.y + bounds.height
+    )
+  }
+
+  private clearPendingBlurHideTimer(): void {
+    if (this.pendingBlurHideTimer) {
+      clearTimeout(this.pendingBlurHideTimer)
+      this.pendingBlurHideTimer = null
+    }
+  }
+
+  private isBlurHideSuppressed(): boolean {
+    return (
+      this.suppressBlurHide ||
+      this.modalDialogBlurHideSuppressed ||
+      this.transientBlurSuppressTimer !== null
+    )
+  }
+
+  /**
+   * 短暂抑制 blur 自动隐藏窗口。
+   *
+   * 窗口激活/呼出瞬间（尤其在其它应用处于全屏时抢焦点）系统可能补发一次瞬时 blur，
+   * 若不抑制会立刻触发 hideWindow 造成"一闪而过"。多次调用取最长的抑制时长，
+   * 避免后一次较短抑制把先前更长的抑制提前释放（例如双击唤醒与普通呼出叠加）。
+   */
+  private suppressBlurHideTransiently(durationMs: number): void {
+    const until = Date.now() + durationMs
+    if (this.transientBlurSuppressTimer && this.transientBlurSuppressUntil >= until) {
+      return
+    }
+    if (this.transientBlurSuppressTimer) {
+      clearTimeout(this.transientBlurSuppressTimer)
+    }
+    this.transientBlurSuppressUntil = until
+    this.transientBlurSuppressTimer = setTimeout(() => {
+      this.transientBlurSuppressTimer = null
+      this.transientBlurSuppressUntil = 0
+    }, durationMs)
+  }
+
+  private beginModalDialogBlurHideSuppression(): void {
+    if (this.modalDialogBlurHideReleaseTimer) {
+      clearTimeout(this.modalDialogBlurHideReleaseTimer)
+      this.modalDialogBlurHideReleaseTimer = null
+    }
+
+    this.modalDialogBlurHideSuppressionDepth += 1
+    this.modalDialogBlurHideSuppressed = true
+  }
+
+  private endModalDialogBlurHideSuppression(releaseDelayMs: number): void {
+    this.modalDialogBlurHideSuppressionDepth = Math.max(
+      0,
+      this.modalDialogBlurHideSuppressionDepth - 1
+    )
+    if (this.modalDialogBlurHideSuppressionDepth > 0) return
+
+    if (this.modalDialogBlurHideReleaseTimer) {
+      clearTimeout(this.modalDialogBlurHideReleaseTimer)
+    }
+
+    this.modalDialogBlurHideReleaseTimer = setTimeout(() => {
+      this.modalDialogBlurHideSuppressed = false
+      this.modalDialogBlurHideReleaseTimer = null
+    }, releaseDelayMs)
+  }
+
+  private isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+    return (
+      value !== null &&
+      (typeof value === 'object' || typeof value === 'function') &&
+      typeof (value as { then?: unknown }).then === 'function'
+    )
+  }
+
+  private deferBlurHideUntilMouseUp(): void {
+    this.pendingBlurHideOnMouseUp = true
+    this.clearPendingBlurHideTimer()
+
+    // 兜底：如果系统没有发出 mouseup，不让 pending 状态永久阻止窗口关闭。
+    this.pendingBlurHideTimer = setTimeout(() => {
+      this.pendingBlurHideTimer = null
+      if (!this.pendingBlurHideOnMouseUp) return
+
+      this.pendingBlurHideOnMouseUp = false
+      if (this.isBlurHideSuppressed()) return
+      if (this.mainWindow?.isFocused()) return
+      if (pluginManager.isPluginViewFocused()) return
+
+      this.lastBlurHideTime = Date.now()
+      this.hideWindow(false)
+    }, 15000)
+  }
+
+  private resolveDeferredBlurHideOnMouseUp(): void {
+    this.pendingBlurHideOnMouseUp = false
+    this.clearPendingBlurHideTimer()
+
+    this.resolveMouseUpVisibility()
+  }
+
+  private resolveMouseUpVisibility(): void {
+    if (!this.mainWindow?.isVisible()) return
+    if (this.isBlurHideSuppressed()) return
+
+    // 拖拽最终落在窗口内时保持窗口；落在窗口外时按普通外部点击处理并关闭。
+    const cursorPoint = screen.getCursorScreenPoint()
+    if (this.isPointInsideMainWindow(cursorPoint)) {
+      if (!this.mainWindow.isFocused() && !pluginManager.isPluginViewFocused()) {
+        this.mainWindow.focus()
+      }
+      return
+    }
+
+    this.lastBlurHideTime = Date.now()
+    this.hideWindow(false)
+  }
+
+  private startMouseStateTracking(): void {
+    if (this.mouseStateTrackingStarted) return
+    this.mouseStateTrackingStarted = true
+
+    // 使用主进程的全局鼠标事件，而不是渲染层 drag 事件，因为 blur 会早于文件进入渲染层发生。
+    globalInputManager.on(WINDOW_BLUR_DRAG_INPUT_CONSUMER, 'mousedown', (event) => {
+      if (this.isLeftMouseButton(event.button)) {
+        this.leftMouseDown = true
+      }
+    })
+
+    globalInputManager.on(WINDOW_BLUR_DRAG_INPUT_CONSUMER, 'mouseup', (event) => {
+      if (!this.isLeftMouseButton(event.button)) return
+
+      this.leftMouseDown = false
+      if (this.pendingBlurHideOnMouseUp) {
+        this.resolveDeferredBlurHideOnMouseUp()
+      }
+    })
+
+    globalInputManager.acquire(WINDOW_BLUR_DRAG_INPUT_CONSUMER)
   }
 
   /**
@@ -158,7 +343,7 @@ class WindowManager {
       show: false,
       hasShadow: true, // 启用窗口阴影（可调整为 false 来移除阴影）
       webPreferences: {
-        preload: path.join(__dirname, '../preload/index.js'),
+        preload: getPreloadPath(),
         backgroundThrottling: false, // 窗口最小化时是否继续动画和定时器
         contextIsolation: true, // 禁用上下文隔离, 渲染进程和preload共用window对象
         nodeIntegration: false, // 渲染进程禁止直接使用 Node
@@ -255,8 +440,9 @@ class WindowManager {
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
       this.mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
     } else {
-      console.log('[Window] 生产模式下加载文件:', path.join(__dirname, '../renderer/index.html'))
-      this.mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+      const rendererPath = getRendererPath('index.html')
+      console.log('[Window] 生产模式下加载文件:', rendererPath)
+      this.mainWindow.loadFile(rendererPath)
     }
 
     // 等待页面加载完成后再处理错误
@@ -268,6 +454,19 @@ class WindowManager {
       console.log('[Window] 页面加载成功!')
     })
 
+    // 监听主渲染进程导航事件，检测刷新（跳转到自身）
+    // 若当前有插件视图显示，则将其从 contentView 移除（不销毁），避免叠层问题
+    this.mainWindow.webContents.on(
+      'did-start-navigation',
+      (_event, url, isInPlace, isMainFrame) => {
+        if (!isMainFrame || isInPlace) return
+        const currentUrl = this.mainWindow?.webContents.getURL()
+        if (currentUrl && url === currentUrl && pluginManager.getCurrentPluginPath() !== null) {
+          pluginManager.detachPluginViewOnRefresh()
+        }
+      }
+    )
+
     // 监听主窗口 webContents 的焦点事件
     this.mainWindow.webContents.on('focus', () => {
       // 只在非恢复焦点状态时才更新 lastFocusTarget，避免显示窗口流程中被意外覆盖
@@ -277,7 +476,13 @@ class WindowManager {
     })
 
     this.mainWindow.on('blur', () => {
-      if (this.suppressBlurHide) return
+      if (this.isBlurHideSuppressed()) return
+
+      // 左键仍按下时可能是从外部拖文件进窗口，先等 mouseup 再决定是否隐藏。
+      if (this.leftMouseDown) {
+        this.deferBlurHideUntilMouseUp()
+        return
+      }
 
       if (platform.isLinux) {
         // Linux 上去掉了 type:'panel'，现在 blur 只会在真正点击其他窗口时触发。
@@ -288,6 +493,7 @@ class WindowManager {
         }
         this.blurHideTimer = setTimeout(() => {
           this.blurHideTimer = null
+          if (this.isBlurHideSuppressed()) return
           // 主窗口重新获焦 → 不隐藏
           if (this.mainWindow?.isFocused()) return
           // 插件视图持有焦点（应用内部切换）→ 不隐藏
@@ -302,6 +508,8 @@ class WindowManager {
         this.hideWindow(false)
       }
     })
+
+    this.startMouseStateTracking()
 
     this.mainWindow.on('show', () => {
       // 开始恢复焦点流程，防止 focus 事件监听器修改 lastFocusTarget
@@ -418,6 +626,15 @@ class WindowManager {
         }
       },
       {
+        label: '游戏模式',
+        type: 'checkbox',
+        checked: dndManager.manualEnabled,
+        click: () => {
+          dndManager.toggleManual()
+          this.refreshTrayMenu()
+        }
+      },
+      {
         type: 'separator'
       },
       {
@@ -445,6 +662,14 @@ class WindowManager {
         }
       }
     ])
+  }
+
+  public refreshTrayMenu(): void {
+    if (!this.tray) return
+    this.createTrayMenu()
+    if (platform.isLinux) {
+      this.tray.setContextMenu(this.trayMenu)
+    }
   }
 
   /**
@@ -486,7 +711,7 @@ class WindowManager {
     if (this.isDoubleTapShortcut(keyToRegister)) {
       const modifier = keyToRegister.split('+')[0]
       doubleTapManager.register(modifier, () => {
-        this.toggleWindow()
+        if (!dndManager.shouldIgnoreHotkeys()) this.toggleWindowFromDoubleTap()
       })
       this.currentShortcut = keyToRegister
       this.isDoubleTapMode = true
@@ -496,7 +721,7 @@ class WindowManager {
 
     // 普通快捷键模式：通过 globalShortcut 注册
     const ret = globalShortcut.register(keyToRegister, () => {
-      this.toggleWindow()
+      if (!dndManager.shouldIgnoreHotkeys()) this.toggleWindow()
     })
 
     if (!ret) {
@@ -505,11 +730,11 @@ class WindowManager {
       if (oldIsDoubleTapMode) {
         const oldModifier = oldShortcut.split('+')[0]
         doubleTapManager.register(oldModifier, () => {
-          this.toggleWindow()
+          if (!dndManager.shouldIgnoreHotkeys()) this.toggleWindowFromDoubleTap()
         })
       } else {
         globalShortcut.register(oldShortcut, () => {
-          this.toggleWindow()
+          if (!dndManager.shouldIgnoreHotkeys()) this.toggleWindow()
         })
       }
       return false
@@ -522,19 +747,7 @@ class WindowManager {
     return ret
   }
 
-  public setPreviousActiveWindow(
-    windowInfo: {
-      app: string
-      bundleId?: string
-      pid?: number
-      title?: string
-      x?: number
-      y?: number
-      width?: number
-      height?: number
-      appPath?: string
-    } | null
-  ): void {
+  public setPreviousActiveWindow(windowInfo: typeof this.previousActiveWindow): void {
     this.previousActiveWindow = windowInfo
   }
 
@@ -578,6 +791,30 @@ class WindowManager {
         return
       }
       this.showWindow()
+      if (platform.isWindows) {
+        this.scheduleWindowsHotkeyRefocus()
+      }
+    }
+  }
+
+  private toggleWindowFromDoubleTap(): void {
+    if (!this.mainWindow) return
+
+    const willShow = !(this.mainWindow.isFocused() && this.mainWindow.isVisible())
+    if (willShow) {
+      // Double-tap 的 uiohook 回调刚触发后，系统可能补发一次 transient blur，短暂忽略避免刚显示就关闭。
+      this.suppressBlurHideTransiently(350)
+    }
+
+    this.toggleWindow()
+
+    if (willShow && platform.isWindows) {
+      if (this.doubleTapFocusTimer) clearTimeout(this.doubleTapFocusTimer)
+      // Windows 上延后一小段时间再聚焦，避开窗口 show 和系统焦点切换尚未稳定的阶段。
+      this.doubleTapFocusTimer = setTimeout(() => {
+        this.refocusSearchAfterDoubleTap()
+        this.doubleTapFocusTimer = null
+      }, 80)
     }
   }
 
@@ -587,20 +824,56 @@ class WindowManager {
   private forceActivateWindow(): void {
     if (!this.mainWindow) return
 
-    // 1. 显示窗口
-    this.mainWindow.show()
-
-    // 2. macOS特殊处理：重申置顶，防止因为系统事件掉层级
+    // macOS 使用非激活 panel 保留原应用的前台状态。短暂抑制呼出瞬间的 blur，
+    // 但不要激活整个应用，否则会破坏快捷面板不抢占原应用焦点的交互语义。
     if (platform.isMacOS) {
+      this.suppressBlurHideTransiently(200)
       this.mainWindow.setAlwaysOnTop(true, 'modal-panel', 1)
+      this.mainWindow.show()
       return
     }
 
-    // 3. 设置窗口层级为最前
+    // Windows / Linux：显示后重申层级并聚焦
+    this.mainWindow.show()
     this.mainWindow.setAlwaysOnTop(true)
-
-    // 4. 聚焦窗口
     this.mainWindow.focus()
+  }
+
+  private refocusSearchAfterDoubleTap(): void {
+    if (!platform.isWindows) return
+    if (!this.mainWindow?.isVisible()) return
+
+    this.refocusActiveContentOnWindows()
+  }
+
+  private scheduleWindowsHotkeyRefocus(): void {
+    if (!platform.isWindows) return
+    if (this.windowsHotkeyFocusTimer) clearTimeout(this.windowsHotkeyFocusTimer)
+    // Windows 前台键盘目标有时会晚于 show/focus 稳定，延后一小段时间再补激活。
+    this.windowsHotkeyFocusTimer = setTimeout(() => {
+      this.refocusActiveContentOnWindows()
+      this.windowsHotkeyFocusTimer = null
+    }, 80)
+  }
+
+  private refocusActiveContentOnWindows(): void {
+    if (!platform.isWindows) return
+    if (!this.mainWindow?.isVisible()) return
+
+    app.focus({ steal: true })
+    this.mainWindow.show()
+    this.mainWindow.moveTop()
+    // Electron 的 isFocused 有时已经为 true，但 Windows 前台键盘目标仍未切到本应用；这里用原生激活补齐。
+    NativeWindowManager.activateWindow(process.pid)
+    this.mainWindow.focus()
+    if (pluginManager.getCurrentPluginPath() !== null && this.lastFocusTarget !== 'mainWindow') {
+      pluginManager.focusPluginView()
+      setImmediate(() => pluginManager.forceRepaintCurrentView())
+      return
+    }
+
+    this.mainWindow.webContents.focus()
+    this.mainWindow.webContents.send('focus-search', this.previousActiveWindow || null)
   }
 
   /**
@@ -611,28 +884,68 @@ class WindowManager {
   }
 
   /**
-   * 将窗口移动到鼠标所在显示器
-   * 优先恢复该显示器记忆的位置，否则居中显示
+   * 根据窗口呼出位置策略将窗口移动到目标显示器并定位
+   * - remember：优先恢复该显示器记忆的位置，否则居中
+   * - cursor：鼠标所在显示器居中
+   * - primary：主显示器居中
+   * - lastActive：上次活动窗口所在显示器居中（无记录时 fallback 到鼠标屏）
    */
   private moveWindowToCursor(): void {
     if (!this.mainWindow) return
 
-    const { width, height, x: displayX, y: displayY, id: displayId } = this.getDisplayAtCursor()
+    let target: { width: number; height: number; x: number; y: number; id: number }
 
-    const savedPosition = this.windowPositionsByDisplay[displayId]
-
-    let x: number, y: number
-
-    if (savedPosition) {
-      // 恢复该显示器记忆的位置
-      x = savedPosition.x
-      y = savedPosition.y
-    } else {
-      // 计算默认居中位置（基于最大窗口高度）
-      x = displayX + Math.floor((width - WINDOW_WIDTH) / 2)
-      y = displayY + Math.floor((height - WINDOW_DEFAULT_HEIGHT) / 2)
+    switch (this.windowPositionStrategy) {
+      case 'primary': {
+        const display = screen.getPrimaryDisplay()
+        target = { ...display.workArea, id: display.id }
+        break
+      }
+      case 'lastActive': {
+        const prev = this.previousActiveWindow
+        if (
+          prev &&
+          typeof prev.x === 'number' &&
+          typeof prev.y === 'number' &&
+          Number.isFinite(prev.x) &&
+          Number.isFinite(prev.y)
+        ) {
+          const centerX =
+            prev.x +
+            (typeof prev.width === 'number' && Number.isFinite(prev.width)
+              ? Math.floor(prev.width / 2)
+              : 0)
+          const centerY =
+            prev.y +
+            (typeof prev.height === 'number' && Number.isFinite(prev.height)
+              ? Math.floor(prev.height / 2)
+              : 0)
+          const display = screen.getDisplayNearestPoint({ x: centerX, y: centerY })
+          target = { ...display.workArea, id: display.id }
+        } else {
+          target = this.getDisplayAtCursor()
+        }
+        break
+      }
+      case 'cursor': {
+        target = this.getDisplayAtCursor()
+        break
+      }
+      case 'remember':
+      default: {
+        const { width, height, x: displayX, y: displayY, id: displayId } = this.getDisplayAtCursor()
+        const savedPosition = this.windowPositionsByDisplay[displayId]
+        if (savedPosition) {
+          this.mainWindow.setPosition(savedPosition.x, savedPosition.y, false)
+          return
+        }
+        target = { width, height, x: displayX, y: displayY, id: displayId }
+        break
+      }
     }
 
+    const x = target.x + Math.floor((target.width - WINDOW_WIDTH) / 2)
+    const y = target.y + Math.floor((target.height - WINDOW_DEFAULT_HEIGHT) / 2)
     this.mainWindow.setPosition(x, y, false)
   }
 
@@ -654,9 +967,12 @@ class WindowManager {
       this.previousActiveWindow = currentWindow
 
       // 唤醒黑名单检查：当前活动窗口在黑名单中时不弹出
-      if (this.isAppInWakeupBlacklist(currentWindow)) {
-        this.isRestoringFocus = false
-        return
+      if (currentWindow.app) {
+        const wakeupWindow = { ...currentWindow, app: currentWindow.app }
+        if (this.isAppInWakeupBlacklist(wakeupWindow)) {
+          this.isRestoringFocus = false
+          return
+        }
       }
     }
 
@@ -686,6 +1002,51 @@ class WindowManager {
 
     // 启动自动返回搜索定时器
     this.startAutoBackToSearchTimer()
+  }
+
+  public withBlurHideSuppressed<T>(
+    callback: () => PromiseLike<T>,
+    releaseDelayMs?: number
+  ): Promise<T>
+  public withBlurHideSuppressed<T>(callback: () => T, releaseDelayMs?: number): T
+  public withBlurHideSuppressed<T>(
+    callback: () => T | PromiseLike<T>,
+    releaseDelayMs: number = DEFAULT_MODAL_DIALOG_BLUR_HIDE_RELEASE_DELAY_MS
+  ): T | Promise<T> {
+    this.beginModalDialogBlurHideSuppression()
+    try {
+      const result = callback()
+      if (this.isPromiseLike(result)) {
+        return Promise.resolve(result).finally(() => {
+          this.endModalDialogBlurHideSuppression(releaseDelayMs)
+        })
+      }
+
+      this.endModalDialogBlurHideSuppression(releaseDelayMs)
+      return result
+    } catch (error) {
+      this.endModalDialogBlurHideSuppression(releaseDelayMs)
+      throw error
+    }
+  }
+
+  public withBlurHideSuppressedSync<T>(
+    callback: () => T,
+    releaseDelayMs: number = DEFAULT_MODAL_DIALOG_BLUR_HIDE_RELEASE_DELAY_MS
+  ): T {
+    this.beginModalDialogBlurHideSuppression()
+    try {
+      const result = callback()
+      if (this.isPromiseLike(result)) {
+        throw new TypeError('withBlurHideSuppressedSync callback must not return a Promise')
+      }
+
+      this.endModalDialogBlurHideSuppression(releaseDelayMs)
+      return result
+    } catch (error) {
+      this.endModalDialogBlurHideSuppression(releaseDelayMs)
+      throw error
+    }
   }
 
   /**
@@ -775,19 +1136,17 @@ class WindowManager {
   }
 
   /**
+   * 更新窗口呼出位置策略
+   */
+  public async updateWindowPositionStrategy(strategy: string): Promise<void> {
+    this.windowPositionStrategy = strategy
+    console.log('[Window] 更新窗口呼出位置策略:', strategy)
+  }
+
+  /**
    * 获取打开窗口前激活的窗口
    */
-  public getPreviousActiveWindow(): {
-    app: string
-    bundleId?: string
-    pid?: number
-    title?: string
-    x?: number
-    y?: number
-    width?: number
-    height?: number
-    appPath?: string
-  } | null {
+  public getPreviousActiveWindow(): typeof this.previousActiveWindow {
     return this.previousActiveWindow
   }
 
@@ -822,21 +1181,27 @@ class WindowManager {
       return false
     }
 
+    const previousApp = this.previousActiveWindow.app
+    if (!previousApp) {
+      console.log('[Window] 前一个激活窗口缺少应用标识')
+      return false
+    }
+
     // 忽略同类启动器工具，避免激活冲突
     const ignoredApps = ['uTools', 'Alfred', 'Raycast', 'Wox', 'Listary']
-    if (ignoredApps.includes(this.previousActiveWindow.app)) {
-      console.log(`跳过恢复同类工具: ${this.previousActiveWindow.app}`)
+    if (ignoredApps.includes(previousApp)) {
+      console.log(`跳过恢复同类工具: ${previousApp}`)
       return false
     }
 
     try {
       const success = clipboardManager.activateApp(this.previousActiveWindow)
       if (success) {
-        console.log(`已恢复激活窗口: ${this.previousActiveWindow.app}`)
+        console.log(`已恢复激活窗口: ${previousApp}`)
         return true
       } else {
         // 静默失败，不报错（可能进程已关闭或窗口已销毁）
-        console.log(`无法恢复窗口: ${this.previousActiveWindow.app}`)
+        console.log(`无法恢复窗口: ${previousApp}`)
         return false
       }
     } catch (error) {
@@ -858,6 +1223,8 @@ class WindowManager {
   public unregisterAllShortcuts(): void {
     globalShortcut.unregisterAll()
     doubleTapManager.unregisterAll()
+    globalInputManager.release(WINDOW_BLUR_DRAG_INPUT_CONSUMER)
+    this.mouseStateTrackingStarted = false
     this.isDoubleTapMode = false
   }
 
@@ -1068,6 +1435,60 @@ class WindowManager {
   }
 
   /**
+   * 打开设置插件中的指定插件市场详情页。
+   * @param pluginName 需要展示详情的插件名称
+   * @returns 打开结果；无法启动设置插件时包含错误信息
+   */
+  public async showPluginMarketDetail(
+    pluginName: string
+  ): Promise<{ success: boolean; error?: string }> {
+    const normalizedName = pluginName.trim()
+    if (!this.mainWindow || !normalizedName) {
+      return { success: false, error: '无效的插件名称' }
+    }
+
+    // 切换到设置插件前释放当前插件视图，避免两个插件视图重叠。
+    if (pluginManager.getCurrentPluginPath() !== null) {
+      pluginManager.hidePluginView()
+      this.notifyBackToSearch()
+    }
+
+    try {
+      const settingPlugin = this.findSettingPlugin()
+      if (!settingPlugin) {
+        return { success: false, error: '未找到设置插件' }
+      }
+
+      // 复用设置插件现有的市场详情跳转事件协议。
+      const result = await api.launchPlugin({
+        path: settingPlugin.path,
+        type: 'plugin',
+        featureCode: 'function.plugin-market-search',
+        name: '插件市场',
+        cmdType: 'over',
+        param: {
+          code: 'function.plugin-market-search',
+          type: 'detail',
+          payload: normalizedName
+        }
+      })
+      if (!result.success) {
+        return { success: false, error: result.error || '打开插件市场失败' }
+      }
+
+      this.moveWindowToCursor()
+      this.forceActivateWindow()
+      return { success: true }
+    } catch (error: unknown) {
+      console.error('[Window] 打开插件市场详情失败:', error)
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : '打开插件市场失败'
+      }
+    }
+  }
+
+  /**
    * 从数据库查找 setting 插件
    */
   private findSettingPlugin(): any {
@@ -1137,9 +1558,15 @@ class WindowManager {
       }
 
       this.moveWindowToCursor()
-      // macOS: forceActivateWindow 不会 setAlwaysOnTop/focus，需要单独处理焦点抢占
-      this.mainWindow.show()
       if (platform.isMacOS) {
+        // 与 forceActivateWindow 一致的激活顺序：先重申 Spaces/层级、激活应用到当前 Space，
+        // 再 show，避免面板落到桌面 Space。此处不直接调用 forceActivateWindow：本路径已用
+        // 外层手动 suppressBlurHide（500ms 释放）覆盖激活期，forceActivateWindow 内部的瞬时
+        // 抑制(200ms)会把它提前释放。
+        this.mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+        this.mainWindow.setAlwaysOnTop(true, 'modal-panel', 1)
+        app.focus({ steal: true })
+        this.mainWindow.show()
         this.mainWindow.focus()
       } else {
         this.forceActivateWindow()

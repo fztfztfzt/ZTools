@@ -3,6 +3,7 @@ import { dialog, shell } from 'electron'
 import { promises as fs } from 'fs'
 import path from 'path'
 import { isBundledInternalPlugin } from '../../core/internalPlugins'
+import providerManager from '../../core/provider/providerManager'
 import { toDevPluginName } from '../../../shared/pluginRuntimeNamespace'
 import { packZpx } from '../../utils/zpxArchive.js'
 import databaseAPI from '../shared/database'
@@ -20,6 +21,7 @@ import {
   type DevProjectRegistry,
   type DevProjectRecord
 } from './pluginDevelopmentRegistry'
+import { openDialog } from '../../utils/windowUtils'
 
 // ============================================================
 // Dependencies Interface
@@ -247,9 +249,9 @@ export class PluginDevProjectsAPI {
       'history-changed'
     )
     filterDbArray('pinned-commands', (item) => item?.pluginName !== effectiveName, 'pinned-changed')
-    filterDbArray('autoStartPlugin', (n) => n !== effectiveName)
-    filterDbArray('outKillPlugin', (n) => n !== effectiveName)
-    filterDbArray('autoDetachPlugin', (n) => n !== effectiveName)
+    filterDbArray('auto-start-plugin', (n) => n !== effectiveName)
+    filterDbArray('out-kill-plugin', (n) => n !== effectiveName)
+    filterDbArray('auto-detach-plugin', (n) => n !== effectiveName)
   }
 
   // ---- Public API ----
@@ -349,16 +351,20 @@ export class PluginDevProjectsAPI {
   public async importDevPlugin(pluginJsonPath?: string): Promise<any> {
     try {
       if (!pluginJsonPath) {
-        const result = await dialog.showOpenDialog(this.deps.mainWindow!, {
-          title: '选择插件配置文件',
-          properties: ['openFile'],
-          filters: [{ name: '插件配置', extensions: ['json'] }],
-          message: '请选择 plugin.json 文件'
-        })
-        if (result.canceled || result.filePaths.length === 0) {
-          return { success: false, error: '未选择文件' }
+        const result = await openDialog(
+          this.deps.mainWindow!,
+          {
+            title: '选择插件配置文件',
+            properties: ['openFile'],
+            filters: [{ name: '插件配置', extensions: ['json'] }],
+            message: '请选择 plugin.json 文件'
+          },
+          '未选择文件'
+        )
+        if (!result.success) {
+          return result
         }
-        pluginJsonPath = result.filePaths[0]
+        pluginJsonPath = result.data!.filePaths[0]
       }
 
       if (path.basename(pluginJsonPath) !== 'plugin.json') {
@@ -487,9 +493,33 @@ export class PluginDevProjectsAPI {
       const registry = this.readRegistry()
       if (!registry.projects[projectName]) return { success: false, error: '开发项目不存在' }
 
+      const registryEntry = registry.projects[projectName]
+      const devEffectiveName = toDevPluginName(projectName)
+      const plugins = this.deps.readInstalledPlugins()
+      const installedDevPlugin = plugins.find(
+        (p) => p?.isDevelopment && p?.name === devEffectiveName
+      )
+      const killPath = installedDevPlugin?.path || registryEntry.projectPath
+
+      if (killPath) {
+        this.deps.pluginManager?.killPlugin(killPath)
+      }
+
+      if (installedDevPlugin) {
+        this.deps.writeInstalledPlugins(
+          plugins.filter((p) => !(p?.isDevelopment && p?.name === devEffectiveName))
+        )
+      }
+
       const { [projectName]: _, ...remainingProjects } = registry.projects
       this.writeRegistry({ ...registry, projects: remainingProjects })
-      this.removePluginUsageData(toDevPluginName(projectName))
+      this.removePluginUsageData(devEffectiveName)
+      // 同步清理该开发插件可能注册过的 provider 配置
+      try {
+        providerManager.cleanupForPlugin(devEffectiveName)
+      } catch (error) {
+        console.error('[DevProjects] 清理 provider 配置失败:', error)
+      }
       this.deps.notifyPluginsChanged()
       console.log('[DevProjects] 项目已移除:', projectName)
       return { success: true, pluginName: projectName }
@@ -573,6 +603,12 @@ export class PluginDevProjectsAPI {
         plugins.filter((p) => !(p?.isDevelopment && p?.name === devEffectiveName))
       )
       this.removePluginUsageData(toDevPluginName(projectName))
+      // 卸载开发模式插件时一并清理其 provider 配置
+      try {
+        providerManager.cleanupForPlugin(devEffectiveName)
+      } catch (error) {
+        console.error('[DevProjects] 清理 provider 配置失败:', error)
+      }
       this.deps.notifyPluginsChanged()
       return { success: true, pluginName: projectName }
     } catch (error: unknown) {
@@ -621,16 +657,20 @@ export class PluginDevProjectsAPI {
       let configPath = providedConfigPath ? path.resolve(providedConfigPath) : ''
 
       if (!configPath) {
-        const result = await dialog.showOpenDialog(this.deps.mainWindow!, {
-          title: '选择 plugin.json',
-          properties: ['openFile'],
-          filters: [{ name: '插件配置', extensions: ['json'] }],
-          message: `为 ${projectName} 选择 plugin.json`
-        })
-        if (result.canceled || result.filePaths.length === 0) {
-          return { success: false, error: '未选择文件' }
+        const result = await openDialog(
+          this.deps.mainWindow!,
+          {
+            title: '选择 plugin.json',
+            properties: ['openFile'],
+            filters: [{ name: '插件配置', extensions: ['json'] }],
+            message: `为 ${projectName} 选择 plugin.json`
+          },
+          '未选择文件'
+        )
+        if (!result.success) {
+          return result
         }
-        configPath = path.resolve(result.filePaths[0])
+        configPath = path.resolve(result.data!.filePaths[0])
       }
 
       if (path.basename(configPath) !== 'plugin.json') {

@@ -7,11 +7,18 @@ import type {
   ShortcutsSettingAliasCommandOption,
   ShortcutsSettingAliasDialogState,
   ShortcutsSettingAliasDraftTarget,
+  ShortcutsSettingCommandCmdType,
   ShortcutsSettingJumpFunction,
+  ShortcutsSettingShortcutTargetOption,
   ShortcutsSettingTab
 } from '@/views/ShortcutsSetting/ShortcutsSetting'
+import { buildShortcutTargetValue } from '@/views/ShortcutsSetting/ShortcutsSetting'
 import {
   COMMAND_ALIASES_KEY,
+  DIRECT_APP_ALIAS_GROUP_KEY,
+  DIRECT_APP_ALIAS_GROUP_TITLE,
+  LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
+  LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
   getCommandId as _getCommandId,
   normalizeCommandAliases
 } from '@shared/commandShared'
@@ -27,9 +34,11 @@ interface GlobalShortcut {
   enabled: boolean
   configurable?: boolean
   configKey?: BuiltInShortcutKey
+  autoCopy?: boolean
+  preScreenshotOptimization?: boolean
 }
 
-type BuiltInShortcutKey = 'search' | 'closePlugin' | 'killPlugin'
+type BuiltInShortcutKey = 'search' | 'closePlugin' | 'killPlugin' | 'esc'
 
 type BuiltInShortcutConfig = Record<BuiltInShortcutKey, boolean>
 
@@ -46,7 +55,8 @@ interface AliasRow {
 const DEFAULT_BUILTIN_SHORTCUTS_ENABLED: BuiltInShortcutConfig = {
   search: true,
   closePlugin: true,
-  killPlugin: true
+  killPlugin: true,
+  esc: true
 }
 
 // 获取平台信息
@@ -98,6 +108,14 @@ const baseBuiltInShortcuts: GlobalShortcut[] = [
     configKey: 'closePlugin'
   },
   {
+    id: 'builtin-esc',
+    shortcut: 'ESC',
+    target: '清空输入/退出插件/隐藏窗口',
+    enabled: true,
+    configurable: true,
+    configKey: 'esc'
+  },
+  {
     id: 'builtin-devtools',
     shortcut: 'DEVTOOLS',
     target: '打开/关闭开发者工具',
@@ -133,8 +151,14 @@ const loading = ref(true)
 const builtInShortcutsEnabled = ref<BuiltInShortcutConfig>({ ...DEFAULT_BUILTIN_SHORTCUTS_ENABLED })
 
 const aliasMappings = ref<CommandAliasStore>({})
-// alias 目标列表来自主进程整理后的 canonical commands，仅包含允许建立映射的插件文本指令
+// alias 目标列表来自主进程整理后的 canonical commands，仅包含允许直接触发的插件指令和系统应用。
 const aliasTargetOptions = ref<ShortcutsSettingAliasCommandOption[]>([])
+const shortcutTargetOptions = computed<ShortcutsSettingShortcutTargetOption[]>(() =>
+  aliasTargetOptions.value.map((target) => ({
+    ...target,
+    value: buildShortcutTargetValue(target)
+  }))
+)
 const aliasDialogVisible = ref(false)
 const aliasDialogRef = ref<InstanceType<typeof AliasMappingDialog> | null>(null)
 const aliasDialogState = ref<ShortcutsSettingAliasDialogState | null>(null)
@@ -209,18 +233,29 @@ const showEditor = ref(false)
 const editingShortcut = ref<GlobalShortcut | null>(null)
 const prefillTarget = ref('')
 
-function getCommandId(pluginName: string, featureCode: string, cmdName: string): string {
+function getCommandId(command: {
+  name: string
+  path?: string
+  type: 'plugin' | 'direct'
+  subType?: 'app' | 'system-setting' | 'local-shortcut'
+  featureCode?: string
+  cmdType?: 'text' | 'window'
+  pluginName?: string
+}): string {
   return _getCommandId({
-    pluginName,
-    featureCode,
-    name: cmdName,
-    cmdType: 'text'
+    type: command.type,
+    subType: command.subType,
+    path: command.path,
+    pluginName: command.pluginName,
+    featureCode: command.featureCode,
+    name: command.name,
+    cmdType: command.cmdType
   })
 }
 
 function getAliasTargetLabel(target: ShortcutsSettingAliasCommandOption | null): string {
   if (!target) return '目标已失效'
-  return `${target.pluginTitle} / ${target.cmdName}`
+  return target.label
 }
 
 function cloneAliasStore(): CommandAliasStore {
@@ -247,7 +282,7 @@ function resolveAliasTarget(
     // 优先复用当前最新的目标指令数据；若目标已经不在候选列表中，则退回路由里带过来的草稿信息
     aliasTargetMap.value.get(target.commandId) || {
       ...target,
-      label: `${target.pluginTitle} / ${target.cmdName}`
+      label: `${target.groupTitle} / ${target.cmdName}`
     }
   )
 }
@@ -311,7 +346,11 @@ async function saveAliasMappings(nextStore: CommandAliasStore): Promise<boolean>
 async function loadGlobalShortcuts(): Promise<void> {
   try {
     const data = await window.ztools.internal.dbGet('global-shortcuts')
-    globalShortcuts.value = data || []
+    globalShortcuts.value = (data || []).map((shortcut: any) => ({
+      ...shortcut,
+      autoCopy: shortcut.autoCopy ?? false,
+      preScreenshotOptimization: shortcut.preScreenshotOptimization ?? false
+    }))
   } catch (err) {
     console.error('加载全局快捷键失败:', err)
   }
@@ -355,25 +394,140 @@ async function loadAliasTargets(): Promise<void> {
     const pluginMap = new Map((result.plugins || []).map((plugin: any) => [plugin.name, plugin]))
     const targetMap = new Map<string, ShortcutsSettingAliasCommandOption>()
 
-    for (const command of result.commands || []) {
-      // alias 目标仅允许插件文本指令，直接启动项和匹配指令都不进入候选列表
-      if (command.type !== 'plugin' || command.cmdType !== 'text') continue
-      if (!command.pluginName || !command.featureCode || !command.name) continue
+    const addTarget = (target: ShortcutsSettingAliasCommandOption): void => {
+      targetMap.set(target.commandId, target)
+    }
+
+    const addPluginTarget = (command: any, cmdType: ShortcutsSettingCommandCmdType): void => {
+      if (command.type !== 'plugin') return
+      if (!command.pluginName || !command.featureCode || !command.name) return
 
       const plugin = pluginMap.get(command.pluginName)
       const pluginTitle = command.pluginTitle || plugin?.title || command.pluginName
-      const commandId = getCommandId(command.pluginName, command.featureCode, command.name)
+      const commandId = getCommandId({
+        type: 'plugin',
+        path: command.path,
+        pluginName: command.pluginName,
+        featureCode: command.featureCode,
+        name: command.name,
+        cmdType
+      })
 
-      targetMap.set(commandId, {
+      addTarget({
         commandId,
+        type: 'plugin',
+        path: command.path,
+        groupKey: command.pluginName,
+        groupTitle: pluginTitle,
+        featureCode: command.featureCode,
+        subtitle: command.featureCode,
         pluginName: command.pluginName,
         pluginTitle,
-        featureCode: command.featureCode,
         cmdName: command.name,
-        cmdType: 'text',
+        cmdType,
         icon: command.icon || plugin?.logo,
         label: `${pluginTitle} / ${command.name}`
       })
+    }
+
+    const addDirectAppTarget = (command: any): void => {
+      if (
+        command.type !== 'direct' ||
+        command.subType !== 'app' ||
+        !command.path ||
+        !command.name
+      ) {
+        return
+      }
+
+      const commandId = getCommandId({
+        type: 'direct',
+        subType: 'app',
+        path: command.path,
+        name: command.name,
+        cmdType: 'text'
+      })
+
+      addTarget({
+        commandId,
+        type: 'direct',
+        subType: 'app',
+        path: command.path,
+        groupKey: DIRECT_APP_ALIAS_GROUP_KEY,
+        groupTitle: DIRECT_APP_ALIAS_GROUP_TITLE,
+        featureCode: command.path,
+        subtitle: command.path,
+        pluginName: DIRECT_APP_ALIAS_GROUP_KEY,
+        pluginTitle: DIRECT_APP_ALIAS_GROUP_TITLE,
+        cmdName: command.name,
+        cmdType: 'text',
+        icon: command.icon,
+        label: `${DIRECT_APP_ALIAS_GROUP_TITLE} / ${command.name}`
+      })
+    }
+
+    const addLocalShortcutTarget = (command: any): void => {
+      if (
+        command.type !== 'direct' ||
+        command.subType !== 'local-shortcut' ||
+        !command.path ||
+        !command.name
+      ) {
+        return
+      }
+
+      const commandId = getCommandId({
+        type: 'direct',
+        subType: 'local-shortcut',
+        path: command.path,
+        name: command.name,
+        cmdType: 'text'
+      })
+
+      addTarget({
+        commandId,
+        type: 'direct',
+        subType: 'local-shortcut',
+        path: command.path,
+        groupKey: LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
+        groupTitle: LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
+        featureCode: command.path,
+        subtitle: command.path,
+        pluginName: LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
+        pluginTitle: LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
+        cmdName: command.name,
+        cmdType: 'text',
+        icon: command.icon,
+        label: `${LOCAL_SHORTCUT_ALIAS_GROUP_TITLE} / ${command.name}`
+      })
+    }
+
+    for (const command of result.commands || []) {
+      if (command.type === 'direct' && command.subType === 'app') {
+        addDirectAppTarget(command)
+        continue
+      }
+
+      if (command.type === 'direct' && command.subType === 'local-shortcut') {
+        addLocalShortcutTarget(command)
+        continue
+      }
+
+      if (command.cmdType === 'text') {
+        addPluginTarget(command, 'text')
+      }
+    }
+
+    for (const command of result.regexCommands || []) {
+      if (
+        command.cmdType === 'regex' ||
+        command.cmdType === 'over' ||
+        command.cmdType === 'img' ||
+        command.cmdType === 'files' ||
+        command.cmdType === 'window'
+      ) {
+        addPluginTarget(command, command.cmdType)
+      }
     }
 
     aliasTargetOptions.value = Array.from(targetMap.values()).sort((a, b) =>
@@ -563,13 +717,17 @@ function closeEditor(): void {
   prefillTarget.value = ''
 }
 
-async function handleSave(recordedShortcut: string, targetCommand: string): Promise<void> {
+async function handleSave(
+  recordedShortcut: string,
+  targetCommand: string,
+  preScreenshotOptimization: boolean
+): Promise<void> {
   if (!recordedShortcut || !targetCommand) {
     return
   }
 
   if (activeTab.value === 'global') {
-    await handleSaveGlobalShortcut(recordedShortcut, targetCommand)
+    await handleSaveGlobalShortcut(recordedShortcut, targetCommand, preScreenshotOptimization)
   } else {
     await handleSaveAppShortcut(recordedShortcut, targetCommand)
   }
@@ -577,7 +735,8 @@ async function handleSave(recordedShortcut: string, targetCommand: string): Prom
 
 async function handleSaveGlobalShortcut(
   recordedShortcut: string,
-  targetCommand: string
+  targetCommand: string,
+  preScreenshotOptimization: boolean
 ): Promise<void> {
   if (editingShortcut.value) {
     const exists = globalShortcuts.value.some(
@@ -589,6 +748,13 @@ async function handleSaveGlobalShortcut(
     }
 
     const oldShortcut = editingShortcut.value.shortcut
+    const oldTarget = editingShortcut.value.target
+    const autoCopy = editingShortcut.value.autoCopy ?? false // 保留原有 autoCopy 配置
+    const oldPreScreenshotOptimization = editingShortcut.value.preScreenshotOptimization ?? false
+    const shouldRestorePreviousRegistration =
+      oldShortcut !== recordedShortcut ||
+      oldTarget !== targetCommand ||
+      oldPreScreenshotOptimization !== preScreenshotOptimization
 
     try {
       if (oldShortcut !== recordedShortcut) {
@@ -597,7 +763,9 @@ async function handleSaveGlobalShortcut(
 
       const result = await window.ztools.internal.registerGlobalShortcut(
         recordedShortcut,
-        targetCommand
+        targetCommand,
+        autoCopy,
+        preScreenshotOptimization
       )
 
       if (result.success) {
@@ -605,25 +773,30 @@ async function handleSaveGlobalShortcut(
         if (index >= 0) {
           globalShortcuts.value[index].shortcut = recordedShortcut
           globalShortcuts.value[index].target = targetCommand
+          globalShortcuts.value[index].preScreenshotOptimization = preScreenshotOptimization
         }
 
         await saveGlobalShortcuts()
         success('快捷键更新成功!')
         closeEditor()
       } else {
-        if (oldShortcut !== recordedShortcut) {
+        if (shouldRestorePreviousRegistration) {
           await window.ztools.internal.registerGlobalShortcut(
             oldShortcut,
-            editingShortcut.value.target
+            oldTarget,
+            autoCopy,
+            oldPreScreenshotOptimization
           )
         }
         error(`快捷键注册失败: ${result.error}`)
       }
     } catch (err: any) {
-      if (oldShortcut !== recordedShortcut) {
+      if (shouldRestorePreviousRegistration) {
         await window.ztools.internal.registerGlobalShortcut(
           oldShortcut,
-          editingShortcut.value.target
+          oldTarget,
+          autoCopy,
+          oldPreScreenshotOptimization
         )
       }
       console.error('更新快捷键失败:', err)
@@ -642,7 +815,9 @@ async function handleSaveGlobalShortcut(
     id: Date.now().toString(),
     shortcut: recordedShortcut,
     target: targetCommand,
-    enabled: true
+    enabled: true,
+    autoCopy: false,
+    preScreenshotOptimization
   }
 
   globalShortcuts.value.push(newShortcut)
@@ -651,7 +826,9 @@ async function handleSaveGlobalShortcut(
   try {
     const result = await window.ztools.internal.registerGlobalShortcut(
       recordedShortcut,
-      targetCommand
+      targetCommand,
+      false,
+      preScreenshotOptimization
     )
     if (result.success) {
       success('快捷键添加成功!')
@@ -799,6 +976,73 @@ async function handleDelete(id: string): Promise<void> {
   }
 }
 
+// 处理自动复制开关切换
+async function handleAutoCopyToggle(shortcut: any, event: Event): Promise<void> {
+  console.log('[AutoCopy] 开关切换触发', { shortcut, event })
+
+  const target = event.target as HTMLInputElement | null
+  if (!target) {
+    console.error('[AutoCopy] 无法获取 target 元素')
+    return
+  }
+
+  const newAutoCopy = target.checked
+  console.log('[AutoCopy] 新状态:', newAutoCopy, '旧状态:', shortcut.autoCopy)
+
+  try {
+    // 1. 更新本地数据
+    const index = globalShortcuts.value.findIndex((s) => s.id === shortcut.id)
+    console.log('[AutoCopy] 找到快捷键索引:', index)
+
+    if (index >= 0) {
+      globalShortcuts.value[index].autoCopy = newAutoCopy
+      console.log('[AutoCopy] 本地数据已更新:', globalShortcuts.value[index])
+    }
+
+    // 2. 保存到数据库（清理数据，只保留可序列化的字段）
+    console.log('[AutoCopy] 开始保存到数据库...')
+    const dataToSave = globalShortcuts.value.map((s) => ({
+      id: s.id,
+      shortcut: s.shortcut,
+      target: s.target,
+      enabled: s.enabled,
+      autoCopy: s.autoCopy,
+      preScreenshotOptimization: s.preScreenshotOptimization,
+      ...(s.configurable !== undefined && { configurable: s.configurable }),
+      ...(s.configKey !== undefined && { configKey: s.configKey })
+    }))
+    await window.ztools.internal.dbPut('global-shortcuts', dataToSave)
+    console.log('[AutoCopy] 数据库保存成功')
+
+    // 3. 通知主进程更新配置
+    console.log('[AutoCopy] 通知主进程更新配置:', {
+      shortcut: shortcut.shortcut,
+      autoCopy: newAutoCopy,
+      preScreenshotOptimization: shortcut.preScreenshotOptimization ?? false
+    })
+    const result = await window.ztools.internal.updateGlobalShortcutConfig(shortcut.shortcut, {
+      autoCopy: newAutoCopy,
+      preScreenshotOptimization: shortcut.preScreenshotOptimization ?? false
+    })
+    console.log('[AutoCopy] 主进程配置更新结果:', result)
+
+    if (!result.success) {
+      throw new Error(result.error || '更新配置失败')
+    }
+
+    console.log('[AutoCopy] 自动复制开关切换完成')
+  } catch (err: any) {
+    console.error('[AutoCopy] 更新自动复制开关失败:', err)
+    // 回滚
+    target.checked = !newAutoCopy
+    const index = globalShortcuts.value.findIndex((s) => s.id === shortcut.id)
+    if (index >= 0) {
+      globalShortcuts.value[index].autoCopy = !newAutoCopy
+      console.log('[AutoCopy] 已回滚本地数据')
+    }
+  }
+}
+
 onMounted(() => {
   const userAgent = navigator.userAgent.toLowerCase()
   const platform = navigator.platform.toLowerCase()
@@ -807,6 +1051,27 @@ onMounted(() => {
   isWindows.value = platform.includes('win') || userAgent.includes('windows')
 
   void loadShortcuts()
+
+  // 监听本地启动项变化，实时更新可选目标列表
+  if (window.ztools.internal.onLocalShortcutsChanged) {
+    window.ztools.internal.onLocalShortcutsChanged(() => {
+      void loadAliasTargets()
+    })
+  }
+
+  // 监听系统应用变化，实时更新可选目标列表
+  if (window.ztools.internal.onAppsChanged) {
+    window.ztools.internal.onAppsChanged(() => {
+      void loadAliasTargets()
+    })
+  }
+
+  // 监听指令别名变化，实时更新别名列表
+  if (window.ztools.internal.onCommandAliasesChanged) {
+    window.ztools.internal.onCommandAliasesChanged(() => {
+      void loadAliasMappings()
+    })
+  }
 })
 
 useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
@@ -890,7 +1155,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                   {{ row.targetLabel }}
                 </div>
                 <div class="alias-target-subtitle">
-                  {{ row.missingTarget ? row.commandId : row.target?.featureCode }}
+                  {{ row.missingTarget ? row.commandId : row.target?.subtitle }}
                 </div>
               </div>
 
@@ -1071,6 +1336,23 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
               </div>
 
               <div class="shortcut-meta">
+                <!-- 自动复制开关（仅全局快捷键） -->
+                <div
+                  v-if="activeTab === 'global'"
+                  class="auto-copy-control"
+                  :title="(shortcut.autoCopy ?? false) ? '已启用自动复制' : '已禁用自动复制'"
+                >
+                  <span class="auto-copy-label">自动复制</span>
+                  <label class="toggle auto-copy-toggle">
+                    <input
+                      type="checkbox"
+                      :checked="shortcut.autoCopy ?? false"
+                      @change="handleAutoCopyToggle(shortcut, $event)"
+                    />
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+
                 <button
                   class="icon-btn edit-btn"
                   title="编辑"
@@ -1136,6 +1418,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
         v-if="showShortcutEditor"
         :editing-shortcut="editingShortcut"
         :prefill-target="prefillTarget"
+        :target-options="shortcutTargetOptions"
         :is-app-shortcut="activeTab === 'app'"
         @back="closeEditor"
         @save="handleSave"
@@ -1360,6 +1643,20 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
   gap: 6px;
 }
 
+.auto-copy-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 8px;
+  flex-shrink: 0;
+}
+
+.auto-copy-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .built-in-toggle {
   transform: scale(0.85);
   transform-origin: center;
@@ -1550,6 +1847,12 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.auto-copy-toggle {
+  margin-right: 8px;
+  transform: scale(0.85);
+  transform-origin: center;
 }
 
 .edit-btn {

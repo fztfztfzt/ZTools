@@ -26,17 +26,92 @@ interface UwpAppInfo {
   installLocation: string
 }
 
+export interface ExplorerLaunchOptions {
+  target: string
+  parameters?: string
+  workingDirectory?: string
+  verb?: string
+  showCommand?: number
+}
+
+export interface ExplorerLaunchResult {
+  success: boolean
+  hresult: number
+  stage: string
+}
+
+export interface WindowsShortcutInfo {
+  name: string
+  path: string
+  icon?: string
+  targetPath?: string
+  sourceType?: 'lnk' | 'url' | 'lnk-url' | string
+}
+
+export interface FileLocationWindowInfo {
+  platform?: 'win32' | 'darwin'
+  kind?: 'windows-explorer' | 'windows-file-dialog' | 'mac-finder' | 'mac-file-dialog'
+  preciseTarget?: boolean
+  hwnd?: number
+  windowId?: number
+  finderId?: number
+  pid?: number
+  bundleId?: string
+  app?: string
+  title?: string
+  className?: string
+  axRole?: string
+  axSubrole?: string
+  path?: string
+  url?: string
+}
+
+/** 区域截图选项 */
+export interface ScreenCaptureOptions {
+  /**
+   * 选区确定后直接出图，跳过编辑态（工具栏/标注）。
+   * 默认 true：框选/点选完成即出图；传 false 才进入编辑态。
+   */
+  autoConfirm?: boolean
+}
+
+/** 区域截图结果 */
+export interface ScreenCaptureResult {
+  success: boolean
+  width?: number
+  height?: number
+  /** 截图左上角 x 坐标（成功时，macOS 暂不支持） */
+  x?: number
+  /** 截图左上角 y 坐标（成功时，macOS 暂不支持） */
+  y?: number
+  /** 截图 PNG 的 base64（成功时） */
+  base64?: string
+}
+
 interface NativeAddon {
   startMonitor: (callback: () => void) => void
   stopMonitor: () => void
+  setClipboardPollingBoost?: (intervalMs: number, durationMs: number) => void
   startWindowMonitor: (callback: (windowInfo: WindowInfo) => void) => void
   stopWindowMonitor: () => void
   getActiveWindow: () => ActiveWindowResult | null
   activateWindow: (identifier: string | number) => boolean
   simulatePaste: () => boolean
   simulateKeyboardTap: (key: string, ...modifiers: string[]) => boolean
+  ensureOptimizedShortcutListener: (
+    callback: (payload: { shortcut: string; primed: boolean }) => void
+  ) => void
+  stopOptimizedShortcutListener: () => void
+  registerOptimizedShortcut: (shortcut: string) => { success: boolean; error?: string }
+  unregisterOptimizedShortcut: (shortcut: string) => { success: boolean; error?: string }
+  getOptimizedShortcutCount: () => number
+  primeScreenshotFrame: () => boolean
   startRegionCapture: (
     callback: (result: { success: boolean; width?: number; height?: number }) => void
+  ) => void
+  startRegionCaptureWithPrimedFrame: (
+    options: ScreenCaptureOptions,
+    callback: (result: ScreenCaptureResult) => void
   ) => void
   getClipboardFiles: () => ClipboardFile[]
   setClipboardFiles: (files: Array<string | { path: string }>) => boolean
@@ -52,24 +127,52 @@ interface NativeAddon {
   stopMouseMonitor: () => void
   getUwpApps: () => UwpAppInfo[]
   launchUwpApp: (appId: string) => boolean
+  launchViaExplorer: (options: ExplorerLaunchOptions) => Promise<ExplorerLaunchResult>
   getFileIcon: (filePath: string) => Promise<Buffer>
   resolveMuiStrings: (refs: string[]) => { [ref: string]: string }
+  scanWindowsShortcuts: (
+    scanPaths: string[],
+    rootScanPaths: string[],
+    skipFolders: string[]
+  ) => WindowsShortcutInfo[]
   startColorPicker: (callback: (result: { success: boolean; hex: string | null }) => void) => void
   stopColorPicker: () => void
   /** 通过 Unicode 输入法模拟键入单个字符/字素簇 */
   unicodeType: (segment: string) => boolean
   /** Windows: 通过 COM IShellWindows 查询指定窗口句柄对应的 Explorer 文件夹路径 */
   getExplorerFolderPath: (hwnd: number) => string | null
+  /** Windows/macOS: 获取文件管理器窗口 */
+  getAllExplorerWindows: () => Array<FileLocationWindowInfo | string>
+  /** Windows/macOS: 设置文件管理器或文件选择对话框地址栏路径 */
+  setAddressBar: (identifier: number | string | FileLocationWindowInfo, address: string) => boolean
+  /** Windows: 判断窗口是否是可安全修改地址栏的文件定位窗口 */
+  isFileLocationWindow?: (hwnd: number) => boolean
   /** Windows: 读取指定浏览器窗口的当前 URL，结果通过 callback 返回 */
   readBrowserWindowUrl: (
     browserName: string,
     hwnd: number,
     callback: (url: string | null) => void
   ) => void
+  /**
+   * 获取当前选中的内容（支持文本、文件、图像）
+   * 实现方式：
+   * - Windows: 优先使用 UI Automation API，回退到剪贴板方法
+   * - macOS: 使用模拟复制方法（Cmd+C）
+   * 自动暂停 clipboardMonitor，防止误触发监听
+   */
+  getSelectedContent: () => Array<
+    | { type: 'text'; data: string }
+    | { type: 'file'; data: string[] }
+    | { type: 'image'; data: string }
+  >
+  launchCuiShell: (shell: string, workingDirectory: string) => boolean
 }
 
 interface WindowInfo {
   app: string // 应用名称（如 "Finder.app"）
+  platform?: 'win32' | 'darwin'
+  kind?: FileLocationWindowInfo['kind']
+  preciseTarget?: boolean
   bundleId?: string // macOS 独有
   pid?: number // 进程ID (macOS 和 Windows 都有)
   title?: string // 窗口标题
@@ -77,15 +180,33 @@ interface WindowInfo {
   y?: number // 窗口 y 坐标
   width?: number // 窗口宽度
   height?: number // 窗口高度
+  isFullscreen?: boolean // macOS 焦点窗口是否处于系统全屏状态
   appPath?: string // 应用路径
   className?: string // Windows 窗口类名（用于区分 CabinetWClass/Progman/WorkerW 等）
   hwnd?: number // Windows 窗口句柄（用于 COM 查询 Explorer 路径）
+  windowId?: number
+  finderId?: number
+  axRole?: string
+  axSubrole?: string
+  path?: string
+  url?: string
 }
 
 interface ActiveWindowResult {
   app: string
+  appName?: string
   bundleId?: string
   pid?: number
+  processId?: number
+  title?: string
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  appPath?: string
+  className?: string
+  hwnd?: number
+  isFullscreen?: boolean
   error?: string
 }
 
@@ -168,6 +289,18 @@ export class ClipboardMonitor {
    */
   get isMonitoring(): boolean {
     return this._isMonitoring
+  }
+
+  /**
+   * macOS: 临时提升剪贴板轮询频率（仅在当前进程内有效）
+   * @param intervalMs - 轮询间隔（毫秒），建议设置为 20-50ms
+   * @param durationMs - 持续时间（毫秒）
+   */
+  static setClipboardPollingBoost(intervalMs: number, durationMs: number): void {
+    const boostFn = (addon as NativeAddon).setClipboardPollingBoost
+    if (platform === 'darwin' && typeof boostFn === 'function') {
+      boostFn(intervalMs, durationMs)
+    }
   }
 
   /**
@@ -284,10 +417,10 @@ export class WindowManager {
   /**
    * 获取当前激活的窗口信息
    * @returns 窗口信息对象
-   * - macOS: { app, bundleId, pid }
-   * - Windows: { app, pid }
+   * - macOS: { app, bundleId, pid, x, y, width, height, isFullscreen }
+   * - Windows: { app, pid, x, y, width, height, className, hwnd }
    */
-  static getActiveWindow(): { app: string; bundleId?: string; pid?: number } | null {
+  static getActiveWindow(): ActiveWindowResult | null {
     if (platform === 'linux') {
       return null
     }
@@ -424,6 +557,66 @@ export class WindowManager {
   }
 
   /**
+   * Windows/macOS: 获取所有文件管理器窗口
+   * @returns 文件管理器窗口列表
+   */
+  static getAllExplorerWindows(): Array<FileLocationWindowInfo | string> {
+    if (platform !== 'win32' && platform !== 'darwin') {
+      throw new Error('getAllExplorerWindows is only available on Windows and macOS')
+    }
+    return (addon as NativeAddon).getAllExplorerWindows()
+  }
+
+  static isFileLocationWindow(hwnd: number): boolean {
+    if (platform !== 'win32') {
+      throw new Error('isFileLocationWindow is only available on Windows')
+    }
+    if (typeof hwnd !== 'number' || !Number.isFinite(hwnd) || hwnd <= 0) {
+      throw new TypeError('hwnd must be a positive number')
+    }
+    return Boolean((addon as NativeAddon).isFileLocationWindow?.(hwnd))
+  }
+
+  /**
+   * Windows/macOS: 设置文件管理器或文件选择对话框地址栏路径
+   * @param target 目标窗口标识或窗口信息
+   * @param address 要跳转的路径或地址
+   * @returns 是否设置成功
+   */
+  static setAddressBar(target: number | string | FileLocationWindowInfo, address: string): boolean {
+    if (platform !== 'win32' && platform !== 'darwin') {
+      throw new Error('setAddressBar is only available on Windows and macOS')
+    }
+    if (typeof address !== 'string' || address.trim() === '') {
+      throw new TypeError('address must be a non-empty string')
+    }
+
+    const identifier =
+      typeof target === 'object' && target !== null
+        ? platform === 'darwin'
+          ? target
+          : target.hwnd
+        : target
+
+    if (platform === 'win32') {
+      if (typeof identifier !== 'number' || !Number.isFinite(identifier) || identifier <= 0) {
+        throw new TypeError('target must include a valid hwnd')
+      }
+    } else if (typeof identifier === 'object' && identifier !== null) {
+      if (!identifier.preciseTarget) {
+        throw new TypeError('target must include precise macOS window identity')
+      }
+    } else if (
+      (typeof identifier !== 'number' || !Number.isFinite(identifier) || identifier <= 0) &&
+      (typeof identifier !== 'string' || identifier.trim() === '')
+    ) {
+      throw new TypeError('target must include a valid bundleId or pid')
+    }
+
+    return Boolean((addon as NativeAddon).setAddressBar(identifier, address))
+  }
+
+  /**
    * Windows: 读取指定浏览器窗口的当前 URL
    * @param browserName 浏览器标识（如 chrome/msedge/firefox）
    * @param hwnd 窗口句柄（从 WindowInfo.hwnd 获取）
@@ -526,6 +719,49 @@ export class WindowManager {
     }
     return (addon as NativeAddon).simulateMouseRightClick(x, y)
   }
+
+  /**
+   * 获取当前选中的内容（支持文本、文件、图像）
+   *
+   * 实现方式：
+   * - Windows: 优先使用 UI Automation API，回退到剪贴板方法（适用于 Cursor/VS Code 等编辑器）
+   * - macOS: 使用模拟复制方法（Cmd+C）
+   *
+   * 在模拟复制时会自动暂停内部的 clipboardMonitor，防止误触发监听自身发起的事件
+   *
+   * @returns {Array<{type: string, data: any}>} 选中内容数组
+   * - type: 'text' | 'file' | 'image'
+   * - data: 根据类型不同：
+   *   - text: 字符串
+   *   - file: 文件路径字符串数组
+   *   - image: base64 编码的 PNG 图像（带 format 和 encoding 字段）
+   *
+   * @example
+   * const contents = WindowManager.getSelectedContent();
+   * contents.forEach(item => {
+   *   switch (item.type) {
+   *     case 'text':
+   *       console.log('Selected text:', item.data);
+   *       break;
+   *     case 'file':
+   *       console.log('Selected files:', item.data);
+   *       break;
+   *     case 'image':
+   *       console.log('Selected image (base64):', item.data.substring(0, 50) + '...');
+   *       break;
+   *   }
+   * });
+   */
+  static getSelectedContent(): Array<
+    | { type: 'text'; data: string }
+    | { type: 'file'; data: string[] }
+    | { type: 'image'; data: string }
+  > {
+    if (platform === 'linux') {
+      return []
+    }
+    return (addon as NativeAddon).getSelectedContent()
+  }
 }
 
 /**
@@ -609,40 +845,140 @@ export class MouseMonitor {
   }
 }
 
-/**
- * 区域截图类
- */
-export class ScreenCapture {
+export class OptimizedShortcutManager {
+  private static _callback: ((payload: { shortcut: string; primed: boolean }) => void) | null = null
+  private static _isListening = false
+
   /**
-   * 启动区域截图
-   * @param {Function} callback - 截图完成时的回调函数
-   * - 参数: { success: boolean, width?: number, height?: number, x?: number, y?: number }
-   * - success: 是否成功截图
-   * - width: 截图宽度（成功时）
-   * - height: 截图高度（成功时）
-   * - x: 截图左上角 x 坐标（成功时，macOS 暂不支持）
-   * - y: 截图左上角 y 坐标（成功时，macOS 暂不支持）
+   * 启动 native 优化快捷键监听。
    */
-  static start(
-    callback: (result: {
-      success: boolean
-      width?: number
-      height?: number
-      x?: number
-      y?: number
-    }) => void
-  ): void {
-    if (platform === 'darwin') {
-      // macOS 暂不支持
-      throw new Error('ScreenCapture is not yet supported on macOS')
+  static ensureListener(callback: (payload: { shortcut: string; primed: boolean }) => void): void {
+    if (platform !== 'win32') {
+      return
     }
 
     if (typeof callback !== 'function') {
       throw new TypeError('Callback must be a function')
     }
 
-    ;(addon as NativeAddon).startRegionCapture((result) => {
-      callback(result)
+    OptimizedShortcutManager._callback = callback
+    if (OptimizedShortcutManager._isListening) {
+      return
+    }
+
+    ;(addon as NativeAddon).ensureOptimizedShortcutListener((payload) => {
+      OptimizedShortcutManager._callback?.(payload)
+    })
+    OptimizedShortcutManager._isListening = true
+  }
+
+  /**
+   * 停止 native 优化快捷键监听。
+   */
+  static stopListener(): void {
+    if (platform !== 'win32') {
+      return
+    }
+    if (!OptimizedShortcutManager._isListening) {
+      return
+    }
+
+    ;(addon as NativeAddon).stopOptimizedShortcutListener()
+    OptimizedShortcutManager._isListening = false
+    OptimizedShortcutManager._callback = null
+  }
+
+  /**
+   * 注册一个由 native 接管监听的优化快捷键。
+   */
+  static registerShortcut(shortcut: string): { success: boolean; error?: string } {
+    if (platform !== 'win32') {
+      return { success: false, error: 'optimized shortcut is only supported on Windows' }
+    }
+    return (addon as NativeAddon).registerOptimizedShortcut(shortcut)
+  }
+
+  /**
+   * 注销一个由 native 接管监听的优化快捷键。
+   */
+  static unregisterShortcut(shortcut: string): { success: boolean; error?: string } {
+    if (platform !== 'win32') {
+      return { success: false, error: 'optimized shortcut is only supported on Windows' }
+    }
+    return (addon as NativeAddon).unregisterOptimizedShortcut(shortcut)
+  }
+
+  /**
+   * 获取当前由 native 接管的优化快捷键数量。
+   */
+  static getShortcutCount(): number {
+    if (platform !== 'win32') {
+      return 0
+    }
+    return (addon as NativeAddon).getOptimizedShortcutCount()
+  }
+}
+
+/**
+ * 区域截图类
+ */
+export class ScreenCapture {
+  /**
+   * 预抓取当前虚拟屏幕帧
+   */
+  static prime(): boolean {
+    if (platform === 'darwin') {
+      throw new Error('ScreenCapture is not yet supported on macOS')
+    }
+
+    return (addon as NativeAddon).primeScreenshotFrame()
+  }
+
+  /**
+   * 启动区域截图
+   * @param options 截图选项；直接传函数时按旧签名 start(callback) 处理
+   *   - autoConfirm: 选区确定后直接出图，跳过编辑态（工具栏/标注），默认 true
+   * @param callback 截图完成时的回调函数
+   * - 参数: { success: boolean, width?: number, height?: number, x?: number, y?: number, base64?: string }
+   * - success: 是否成功截图
+   * - width: 截图宽度（成功时）
+   * - height: 截图高度（成功时）
+   * - x: 截图左上角 x 坐标（成功时，macOS 暂不支持）
+   * - y: 截图左上角 y 坐标（成功时，macOS 暂不支持）
+   * - base64: 截图 PNG 的 base64（成功时）
+   *
+   * @example
+   * // 默认：框选/点选完成即出图，不再二次编辑
+   * ScreenCapture.start((result) => { ... });
+   *
+   * // 进入编辑态：选区确定后停留在工具栏，可标注/调整
+   * ScreenCapture.start({ autoConfirm: false }, (result) => { ... });
+   */
+  static start(
+    options: ScreenCaptureOptions | ((result: ScreenCaptureResult) => void),
+    callback?: (result: ScreenCaptureResult) => void
+  ): void {
+    if (platform === 'darwin') {
+      // macOS 暂不支持
+      throw new Error('ScreenCapture is not yet supported on macOS')
+    }
+
+    // 兼容旧签名 start(callback)
+    let opts: ScreenCaptureOptions | undefined
+    let cb: ((result: ScreenCaptureResult) => void) | undefined
+    if (typeof options === 'function') {
+      cb = options
+    } else {
+      opts = options
+      cb = callback
+    }
+
+    if (typeof cb !== 'function') {
+      throw new TypeError('Callback must be a function')
+    }
+
+    ;(addon as NativeAddon).startRegionCaptureWithPrimedFrame(opts ?? {}, (result) => {
+      cb!(result)
     })
   }
 }
@@ -679,6 +1015,33 @@ export class UwpManager {
       throw new TypeError('appId must be a non-empty string')
     }
     return (addon as NativeAddon).launchUwpApp(appId)
+  }
+}
+
+export class WindowsShellLauncher {
+  static launch(options: ExplorerLaunchOptions): Promise<ExplorerLaunchResult> {
+    if (platform !== 'win32') {
+      throw new Error('launchViaExplorer is only supported on Windows')
+    }
+    if (!options || typeof options.target !== 'string' || options.target.trim() === '') {
+      throw new TypeError('target must be a non-empty string')
+    }
+    for (const field of ['parameters', 'workingDirectory', 'verb'] as const) {
+      const value = options[field]
+      if (value !== undefined && typeof value !== 'string') {
+        throw new TypeError(`${field} must be a string`)
+      }
+    }
+    if (
+      options.showCommand !== undefined &&
+      (!Number.isInteger(options.showCommand) ||
+        options.showCommand < 0 ||
+        options.showCommand > 11)
+    ) {
+      throw new RangeError('showCommand must be an integer between 0 and 11')
+    }
+
+    return (addon as NativeAddon).launchViaExplorer(options)
   }
 }
 
@@ -728,6 +1091,22 @@ export class MuiResolver {
     }
     const result = (addon as NativeAddon).resolveMuiStrings(refs)
     return new Map(Object.entries(result))
+  }
+}
+
+export class WindowsShortcutScanner {
+  static scan(
+    scanPaths: string[],
+    rootScanPaths: string[],
+    skipFolders: string[]
+  ): WindowsShortcutInfo[] {
+    if (platform !== 'win32') {
+      throw new Error('WindowsShortcutScanner is only supported on Windows')
+    }
+    if (!Array.isArray(scanPaths) || !Array.isArray(rootScanPaths) || !Array.isArray(skipFolders)) {
+      throw new TypeError('scanPaths, rootScanPaths and skipFolders must be arrays')
+    }
+    return (addon as NativeAddon).scanWindowsShortcuts(scanPaths, rootScanPaths, skipFolders)
   }
 }
 
@@ -802,6 +1181,31 @@ export class ColorPicker {
    */
   static get isActive(): boolean {
     return ColorPicker._isActive
+  }
+}
+
+export class CuiProcess {
+  static async launchPowerShell(workingDirectory: string): Promise<boolean> {
+    if (platform !== 'win32' || !addon || typeof addon.launchCuiShell !== 'function') {
+      return false
+    }
+    try {
+      return addon.launchCuiShell('powershell', workingDirectory)
+    } catch (err) {
+      console.error('[CuiProcess] Failed to launch PowerShell:', err)
+      return false
+    }
+  }
+  static async launchCmd(workingDirectory: string): Promise<boolean> {
+    if (platform !== 'win32' || !addon || typeof addon.launchCuiShell !== 'function') {
+      return false
+    }
+    try {
+      return addon.launchCuiShell('cmd', workingDirectory)
+    } catch (err) {
+      console.error('[CuiProcess] Failed to launch Cmd:', err)
+      return false
+    }
   }
 }
 

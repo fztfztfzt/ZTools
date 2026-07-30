@@ -43,6 +43,7 @@ import SearchBox from './components/search/SearchBox.vue'
 import SearchResults from './components/search/SearchResults.vue'
 import { useCommandDataStore } from './stores/commandDataStore'
 import { useWindowStore } from './stores/windowStore'
+import { CommonKeyboardModifier, readModifiers } from '@renderer/utils/convertKeyboardEvent'
 
 // FileItem 接口（从剪贴板管理器返回的格式）
 interface FileItem {
@@ -68,6 +69,7 @@ const searchResultsRef = ref<{
   resetSelection: () => void
   resetCollapseState: () => void
 } | null>(null)
+let removeAutoCheckUpdateChangedListener: (() => void) | null = null
 // 粘贴的图片数据
 const pastedImageData = ref<string | null>(null)
 // 粘贴的文件数据
@@ -170,9 +172,6 @@ function handleComposing(composing: boolean): void {
 // 关闭插件，返回搜索页（胶囊标签关闭按钮）
 function handleClosePlugin(): void {
   exitPluginToSearch()
-  nextTick(() => {
-    searchBoxRef.value?.focus()
-  })
 }
 
 /**
@@ -182,7 +181,15 @@ function exitPluginToSearch(): void {
   currentView.value = ViewMode.Search
   searchQuery.value = ''
   window.ztools.hidePlugin()
+  focusSearchAfterPluginExit()
   console.log('[PluginExit] 已退出插件并返回搜索视图')
+}
+
+function focusSearchAfterPluginExit(): void {
+  nextTick(() => {
+    updateWindowHeight()
+    searchBoxRef.value?.focus()
+  })
 }
 
 /**
@@ -211,10 +218,12 @@ function handlePluginStepExit(): void {
 // 将浏览器 KeyboardEvent 转换为 Electron KeyboardInputEvent 格式
 function convertToElectronKeyboardEvent(
   direction: 'left' | 'right' | 'up' | 'down' | 'enter',
-  type: 'keyDown' | 'keyUp' = 'keyDown'
+  type: 'keyDown' | 'keyUp' = 'keyDown',
+  modifiers: CommonKeyboardModifier[] = []
 ): {
   type: 'keyDown' | 'keyUp'
   keyCode: string
+  modifiers: CommonKeyboardModifier[]
 } {
   // 映射方向键和回车键的 keyCode
   const keyCodeMap: Record<string, string> = {
@@ -227,7 +236,8 @@ function convertToElectronKeyboardEvent(
 
   return {
     type,
-    keyCode: keyCodeMap[direction]
+    keyCode: keyCodeMap[direction],
+    modifiers
   }
 }
 
@@ -247,9 +257,11 @@ async function handleArrowKeydown(
     event.stopPropagation()
   }
 
+  const modifiers = readModifiers(event)
+
   // 转换为 Electron 格式
-  const keyDownEvent = convertToElectronKeyboardEvent(direction, 'keyDown')
-  const keyUpEvent = convertToElectronKeyboardEvent(direction, 'keyUp')
+  const keyDownEvent = convertToElectronKeyboardEvent(direction, 'keyDown', modifiers)
+  const keyUpEvent = convertToElectronKeyboardEvent(direction, 'keyUp', modifiers)
 
   // 发送给主进程：先发送 keyDown，再发送 keyUp
   try {
@@ -462,6 +474,10 @@ async function handleKeydown(event: KeyboardEvent): Promise<void> {
 
   // Escape 键特殊处理
   if (event.key === 'Escape') {
+    if (!windowStore.builtInEscShortcutEnabled) {
+      return
+    }
+
     event.preventDefault()
 
     if (currentView.value === ViewMode.Plugin) {
@@ -550,6 +566,10 @@ onMounted(async () => {
     if (timeLimit > 0) {
       try {
         const copiedContent = await window.ztools.getLastCopiedContent(timeLimit)
+        // 由于获取剪贴板的异步等待，此时 currentView 可能已经发生改变
+        if ((currentView.value as ViewMode) === ViewMode.Plugin) {
+          return
+        }
         if (copiedContent) {
           if (copiedContent.type === 'image') {
             // 自动粘贴图片
@@ -568,6 +588,11 @@ onMounted(async () => {
       } catch (error) {
         console.error('自动粘贴失败:', error)
       }
+    }
+
+    // 由于获取剪贴板的异步等待，此时 currentView 可能已经发生改变
+    if ((currentView.value as ViewMode) === ViewMode.Plugin) {
+      return
     }
 
     updateWindowHeight()
@@ -870,14 +895,19 @@ onMounted(async () => {
     await commandDataStore.reloadPluginAvailabilityData()
   })
 
-  // 监听更新下载完成事件
-  window.ztools.onUpdateDownloaded((data) => {
-    console.log('更新已下载:', data)
-    windowStore.setUpdateDownloadInfo({
-      hasDownloaded: true,
+  // 自动检查只更新主窗口提示，不直接弹出更新窗口
+  window.ztools.onUpdateAvailable((data) => {
+    console.log('发现可用更新:', data)
+    windowStore.setAvailableUpdateInfo({
+      hasUpdate: true,
       version: data.version,
       changelog: data.changelog
     })
+  })
+
+  // 设置插件切换自动检查后，立即同步主窗口提示的可见性。
+  removeAutoCheckUpdateChangedListener = window.ztools.onAutoCheckUpdateChanged((enabled) => {
+    windowStore.updateAutoCheckUpdateEnabled(enabled)
   })
 
   // 监听更新下载开始事件
@@ -890,8 +920,8 @@ onMounted(async () => {
     console.error('更新下载失败:', data)
   })
 
-  // 检查是否有已下载的更新
-  windowStore.checkDownloadedUpdate()
+  // 恢复已检测到的更新状态
+  windowStore.checkUpdateStatus()
 
   // 监听超级面板搜索请求（主进程转发，携带剪贴板内容）
   window.ztools.onSuperPanelSearch((data: { text: string; clipboardContent?: any }) => {
@@ -943,12 +973,27 @@ onMounted(async () => {
   })
 
   // 监听超级面板窗口匹配搜索请求
-  window.ztools.onSuperPanelSearchWindowCommands((windowInfo: { app?: string; title?: string }) => {
-    const results = commandDataStore.searchWindowCommands(windowInfo)
-    window.ztools.sendSuperPanelWindowCommandsResult({
-      results: JSON.parse(JSON.stringify(results))
-    })
-  })
+  window.ztools.onSuperPanelSearchWindowCommands(
+    (data: {
+      requestId: number
+      windowInfo: {
+        app?: string
+        title?: string
+        className?: string
+        hwnd?: number
+        bundleId?: string
+        pid?: number
+      }
+    }) => {
+      console.log('[超级面板窗口匹配] 收到搜索请求:', data.windowInfo)
+      const results = commandDataStore.searchWindowCommands(data.windowInfo)
+      console.log('[超级面板窗口匹配] 返回结果数:', results.length)
+      window.ztools.sendSuperPanelWindowCommandsResult({
+        requestId: data.requestId,
+        results: JSON.parse(JSON.stringify(results))
+      })
+    }
+  )
 
   // 监听超级面板启动事件（由主进程从超级面板转发）
   window.ztools.onSuperPanelLaunch(
@@ -1028,6 +1073,9 @@ onMounted(async () => {
 
 // 清理
 onUnmounted(() => {
+  // 释放支持主动清理的 IPC 监听器，避免重复挂载后收到多次通知。
+  removeAutoCheckUpdateChangedListener?.()
+  removeAutoCheckUpdateChangedListener = null
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>

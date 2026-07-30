@@ -1,23 +1,30 @@
-import { BrowserWindow, clipboard, ipcMain, screen } from 'electron'
-import os from 'os'
-import path from 'path'
+import { BrowserWindow, ipcMain, screen } from 'electron'
+import { getPreloadPath, getRendererPath } from '../utils/appBundlePath'
 import { is } from '@electron-toolkit/utils'
-import { MouseMonitor, WindowManager, type MouseMonitorResult } from './native/index.js'
+import {
+  ClipboardMonitor,
+  MouseMonitor,
+  WindowManager,
+  type FileLocationWindowInfo,
+  type MouseMonitorResult
+} from './native/index.js'
 import { launchApp } from './commandLauncher/index.js'
 import databaseAPI from '../api/shared/database.js'
+import dndManager from './dndManager.js'
 import pluginsAPI from '../api/renderer/plugins.js'
 import windowManager from '../managers/windowManager.js'
-import clipboardManager from '../managers/clipboardManager.js'
-import { readClipboardFiles } from '../utils/clipboardFiles.js'
+import clipboardManager, { type LastCopiedContent } from '../managers/clipboardManager.js'
 import { applyWindowMaterial, getDefaultWindowMaterial } from '../utils/windowUtils.js'
-import translationManager from './translationManager.js'
+import providerManager from './provider/providerManager.js'
+import { filterSuperPanelPinnedCommands } from './superPanelPinnedCommands.js'
+import { decodeFileUrlToPath } from '../utils/common'
 
 // 超级面板窗口尺寸
 const SUPER_PANEL_WIDTH = 250
 const SUPER_PANEL_HEIGHT = 400
 
-// 模拟复制后等待剪贴板更新的时间
-const CLIPBOARD_WAIT_MS = 50
+// 模拟复制后等待剪贴板更新的时间窗口
+const CLIPBOARD_WAIT_MS = 180
 
 // 剪贴板内容类型
 interface ClipboardContent {
@@ -49,6 +56,8 @@ class SuperPanelManager {
   private mainWindow: BrowserWindow | null = null
   private windowReady = false
   private pendingMessages: Array<{ channel: string; data: any }> = []
+  private windowCommandRequestId = 0
+  private activeWindowCommandRequestId: number | null = null
   private config: SuperPanelConfig = {
     enabled: false,
     mouseButton: 'middle',
@@ -143,6 +152,42 @@ class SuperPanelManager {
     return false
   }
 
+  private enrichFileLocationWindowInfo<
+    T extends { className?: string; hwnd?: number | null; path?: string; url?: string }
+  >(windowInfo: T | null): T | null {
+    if (process.platform !== 'win32' || !windowInfo) {
+      return windowInfo
+    }
+
+    if (windowInfo.className !== 'CabinetWClass' && windowInfo.className !== 'ExploreWClass') {
+      return windowInfo
+    }
+
+    if (
+      typeof windowInfo.hwnd !== 'number' ||
+      !Number.isFinite(windowInfo.hwnd) ||
+      windowInfo.hwnd <= 0
+    ) {
+      return windowInfo
+    }
+
+    try {
+      const folderUrl = WindowManager.getExplorerFolderPath(windowInfo.hwnd)
+      if (!folderUrl) {
+        return windowInfo
+      }
+
+      return {
+        ...windowInfo,
+        url: folderUrl,
+        path: decodeFileUrlToPath(folderUrl)
+      }
+    } catch (error) {
+      console.error('[SuperPanel] Explorer 当前目录读取异常:', error)
+      return windowInfo
+    }
+  }
+
   /**
    * 启动鼠标监听
    */
@@ -177,54 +222,39 @@ class SuperPanelManager {
   // 当前剪贴板内容（在模拟复制后读取）
   private currentClipboardContent: ClipboardContent | null = null
   // 触发时的完整窗口信息
-  private currentWindowInfo: {
-    app: string
-    bundleId?: string
-    pid?: number
-    title?: string
-    x?: number
-    y?: number
-    width?: number
-    height?: number
-    appPath?: string
-  } | null = null
+  private currentWindowInfo:
+    | (FileLocationWindowInfo & {
+        x?: number
+        y?: number
+        width?: number
+        height?: number
+        appPath?: string
+      })
+    | null = null
 
   /**
-   * 读取剪贴板内容（支持文件、图片、文字三种类型）
+   * 将剪贴板管理器返回的数据转换为超级面板使用的结构
    */
-  private readClipboardContent(): ClipboardContent | null {
-    try {
-      // 优先检测文件
-      if (os.platform() === 'darwin' || os.platform() === 'win32') {
-        try {
-          const files = readClipboardFiles()
-          if (Array.isArray(files) && files.length > 0) {
-            return { type: 'file', files }
-          }
-        } catch (error) {
-          console.error('[SuperPanel] 读取文件剪贴板失败:', error)
-        }
-      }
-
-      // 检测图片
-      const image = clipboard.readImage()
-      if (!image.isEmpty()) {
-        const buffer = image.toPNG()
-        const base64 = `data:image/png;base64,${buffer.toString('base64')}`
-        return { type: 'image', image: base64 }
-      }
-
-      // 检测文本
-      const text = clipboard.readText()
-      if (text && text.trim() !== '') {
-        return { type: 'text', text }
-      }
-
-      return null
-    } catch (error) {
-      console.error('[SuperPanel] 读取剪贴板失败:', error)
+  private convertLastCopiedContent(content: LastCopiedContent | null): ClipboardContent | null {
+    if (!content) {
       return null
     }
+
+    if (content.type === 'text') {
+      return typeof content.data === 'string' && content.data.trim() !== ''
+        ? { type: 'text', text: content.data }
+        : null
+    }
+
+    if (content.type === 'image') {
+      return typeof content.data === 'string' && content.data
+        ? { type: 'image', image: content.data }
+        : null
+    }
+
+    return Array.isArray(content.data) && content.data.length > 0
+      ? { type: 'file', files: content.data }
+      : null
   }
 
   /**
@@ -240,12 +270,20 @@ class SuperPanelManager {
       const cachedWindow = clipboardManager.getCurrentWindow()
       const activeWindow = WindowManager.getActiveWindow()
       const windowInfo = activeWindow ? { ...cachedWindow, ...activeWindow } : cachedWindow
-      this.currentWindowInfo = windowInfo ?? null
+      this.currentWindowInfo = this.enrichFileLocationWindowInfo(windowInfo ?? null)
 
       // 1.6. 检查当前窗口是否被屏蔽
       const windowToCheck = activeWindow || cachedWindow
-      if (windowToCheck && this.isWindowBlocked(windowToCheck)) {
-        console.log('[SuperPanel] 当前窗口被屏蔽，跳过触发:', windowToCheck.app)
+      if (windowToCheck?.app) {
+        const blockedWindow = { ...windowToCheck, app: windowToCheck.app }
+        if (this.isWindowBlocked(blockedWindow)) {
+          console.log('[SuperPanel] 当前窗口被屏蔽，跳过触发:', blockedWindow.app)
+          return { shouldBlock: false }
+        }
+      }
+
+      if (dndManager.shouldIgnoreHotkeys()) {
+        console.log('[SuperPanel] 游戏模式/全屏屏蔽，跳过触发')
         return { shouldBlock: false }
       }
 
@@ -261,47 +299,32 @@ class SuperPanelManager {
 
   private async onMouseTriggerAsync(cursorPoint: { x: number; y: number }): Promise<void> {
     try {
-      // 2. 记录当前剪贴板内容快照（用于对比是否有新内容）
-      const oldContent = this.readClipboardContent()
-      const oldClipboardText = clipboard.readText()
+      const lastSequence = clipboardManager.getLastCopiedSequence()
 
-      // 3. 等待鼠标按键释放
-      // await new Promise((resolve) => setTimeout(resolve, 100))
+      // 2. 超级面板触发前，临时提升 macOS 剪贴板轮询频率
+      if (process.platform === 'darwin') {
+        ClipboardMonitor.setClipboardPollingBoost(20, 400)
+      }
 
-      // 4. 模拟复制（Cmd+C on macOS, Ctrl+C on Windows）
+      // 3. 模拟复制（Cmd+C on macOS, Ctrl+C on Windows）
       const modifier = process.platform === 'darwin' ? 'meta' : 'ctrl'
       WindowManager.simulateKeyboardTap('c', modifier)
 
-      // 5. 等待剪贴板更新
-      await new Promise((resolve) => setTimeout(resolve, CLIPBOARD_WAIT_MS))
+      // 4. 等待剪贴板监听捕获本次复制事件
+      const lastCopiedContent = await clipboardManager.getLastCopiedContent(
+        CLIPBOARD_WAIT_MS,
+        lastSequence
+      )
+      const newContent = this.convertLastCopiedContent(lastCopiedContent)
+      const hasNewContent = !!newContent
 
-      // 6. 读取新的剪贴板内容（支持文件/图片/文字）
-      const newContent = this.readClipboardContent()
-      const newClipboardText = clipboard.readText()
-
-      // 7. 判断是否有新的复制内容
-      let hasNewContent = false
-      if (newContent) {
-        if (newContent.type === 'text') {
-          hasNewContent = newClipboardText !== oldClipboardText && newClipboardText.trim() !== ''
-        } else if (newContent.type === 'file') {
-          // 文件：对比文件路径列表
-          const oldPaths = oldContent?.files?.map((f) => f.path).join('|') || ''
-          const newPaths = newContent.files?.map((f) => f.path).join('|') || ''
-          hasNewContent = newPaths !== oldPaths && newPaths !== ''
-        } else if (newContent.type === 'image') {
-          // 图片：只要有图片就认为有新内容（无法精确对比）
-          hasNewContent = !oldContent || oldContent.type !== 'image'
-        }
-      }
-
-      // 8. 保存当前剪贴板内容
+      // 4. 保存当前剪贴板内容
       this.currentClipboardContent = hasNewContent ? newContent : null
 
-      // 9. 显示超级面板窗口
+      // 5. 显示超级面板窗口
       this.showWindow(cursorPoint.x, cursorPoint.y)
 
-      // 10. 根据剪贴板内容决定模式
+      // 6. 根据剪贴板内容决定模式
       if (hasNewContent && newContent) {
         // 有新内容：发送搜索请求到主窗口（携带剪贴板类型和数据）
         this.requestSearch(newContent)
@@ -343,7 +366,7 @@ class SuperPanelManager {
       hasShadow: true,
       type: 'panel',
       webPreferences: {
-        preload: path.join(__dirname, '../preload/index.js'),
+        preload: getPreloadPath(),
         backgroundThrottling: false,
         contextIsolation: true,
         nodeIntegration: false,
@@ -378,7 +401,7 @@ class SuperPanelManager {
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
       win.loadURL(`${process.env['ELECTRON_RENDERER_URL']}/super-panel.html`)
     } else {
-      win.loadFile(path.join(__dirname, '../renderer/super-panel.html'))
+      win.loadFile(getRendererPath('super-panel.html'))
     }
 
     // 窗口加载完成后显示
@@ -507,17 +530,19 @@ class SuperPanelManager {
 
   /**
    * 请求翻译选中的文本
+   * 经 providerManager 按用户默认翻译提供商分发（内置 Bergamot 或插件翻译 provider）。
    */
   private async requestTranslation(text: string): Promise<void> {
     try {
-      const translation = await translationManager.translate(text)
-      if (translation) {
+      const result = await providerManager.invoke('translation', { text })
+      if (result?.text) {
         this.sendToSuperPanel('super-panel-translation', {
-          text: translation,
+          text: result.text,
           sourceText: text
         })
       }
     } catch (error) {
+      // 没有可用的翻译提供商属于正常情形（用户未启用），静默处理
       console.error('[SuperPanel] 翻译请求失败:', error)
     }
   }
@@ -532,10 +557,14 @@ class SuperPanelManager {
           (item: any) => !(item?.type === 'plugin' && disabledPluginPaths.has(item.path))
         )
 
-        visibleCommands.push({
-          ...command,
-          items: visibleItems
-        })
+        if (visibleItems.length === 1) {
+          visibleCommands.push(visibleItems[0])
+        } else if (visibleItems.length > 1) {
+          visibleCommands.push({
+            ...command,
+            items: visibleItems
+          })
+        }
         continue
       }
 
@@ -700,28 +729,10 @@ class SuperPanelManager {
         }
 
         // 递归处理文件夹内部的指令
-        pinnedCommands = pinnedCommands
-          .map((cmd: any) => {
-            if (cmd.isFolder) {
-              cmd.items = cmd.items.filter((item: any) => {
-                if (featureCode) {
-                  return !(item.path === path && item.featureCode === featureCode)
-                }
-                return item.path !== path
-              })
-              return cmd
-            }
-            return cmd
-          })
-          .filter((cmd: any) => {
-            if (cmd.isFolder) {
-              return true
-            }
-            if (featureCode) {
-              return !(cmd.path === path && cmd.featureCode === featureCode)
-            }
-            return cmd.path !== path
-          })
+        pinnedCommands = filterSuperPanelPinnedCommands(pinnedCommands, {
+          path,
+          featureCode
+        }).items
 
         console.log('[SuperPanel] 更新后的固定列表:', pinnedCommands.length, '项')
         databaseAPI.dbPut('super-panel-pinned', pinnedCommands)
@@ -854,10 +865,89 @@ class SuperPanelManager {
       }
     })
 
+    // 超级面板文件位置快捷跳转
+    ipcMain.handle('super-panel:get-file-location-windows', async () => {
+      if (process.platform !== 'win32' && process.platform !== 'darwin') {
+        return []
+      }
+
+      try {
+        const windows = WindowManager.getAllExplorerWindows()
+        console.log('[SuperPanel] 获取文件位置窗口成功:', {
+          platform: process.platform,
+          count: windows.length
+        })
+        return windows
+      } catch (error) {
+        console.error('[SuperPanel] 获取文件位置窗口失败:', error)
+        return []
+      }
+    })
+
+    ipcMain.handle('super-panel:is-file-location-window', async (_event, hwnd: number) => {
+      if (
+        process.platform !== 'win32' ||
+        typeof hwnd !== 'number' ||
+        !Number.isFinite(hwnd) ||
+        hwnd <= 0
+      ) {
+        return { supported: false, isFileLocation: false }
+      }
+
+      try {
+        return {
+          supported: true,
+          isFileLocation: WindowManager.isFileLocationWindow(hwnd)
+        }
+      } catch (error) {
+        console.error('[SuperPanel] 判断文件位置窗口失败:', error)
+        return { supported: false, isFileLocation: false }
+      }
+    })
+
+    ipcMain.handle(
+      'super-panel:set-file-location-address-bar',
+      async (_event, target: number | string | FileLocationWindowInfo, address: string) => {
+        if (
+          (process.platform !== 'win32' && process.platform !== 'darwin') ||
+          !target ||
+          !address
+        ) {
+          return false
+        }
+
+        try {
+          const success = WindowManager.setAddressBar(target, address)
+          console.log('[SuperPanel] 设置文件位置地址栏结果:', {
+            platform: process.platform,
+            target,
+            address,
+            success
+          })
+          return success
+        } catch (error) {
+          console.error('[SuperPanel] 设置文件位置地址栏失败:', error)
+          return false
+        }
+      }
+    )
+
     // 超级面板请求窗口匹配搜索 → 转发给主渲染进程
     ipcMain.handle(
       'super-panel:search-window-commands',
-      (_event, windowInfo: { app?: string; title?: string }) => {
+      (
+        _event,
+        windowInfo: {
+          app?: string
+          title?: string
+          className?: string
+          hwnd?: number
+          bundleId?: string
+          pid?: number
+          path?: string
+          url?: string
+        }
+      ) => {
         // 设置触发前的窗口信息到主窗口管理器
         if (this.currentWindowInfo) {
           windowManager.setPreviousActiveWindow(this.currentWindowInfo)
@@ -866,14 +956,25 @@ class SuperPanelManager {
           this.sendToSuperPanel('super-panel-window-commands-data', { results: [] })
           return
         }
-        this.mainWindow.webContents.send('super-panel-search-window-commands', windowInfo)
+        const requestId = ++this.windowCommandRequestId
+        this.activeWindowCommandRequestId = requestId
+        this.mainWindow.webContents.send('super-panel-search-window-commands', {
+          requestId,
+          windowInfo
+        })
       }
     )
 
     // 主渲染进程返回窗口匹配结果 → 转发到超级面板
-    ipcMain.on('super-panel-window-commands-result', (_event, data: { results: any[] }) => {
-      this.sendToSuperPanel('super-panel-window-commands-data', data)
-    })
+    ipcMain.on(
+      'super-panel-window-commands-result',
+      (_event, data: { requestId?: number; results: any[] }) => {
+        if (data.requestId !== this.activeWindowCommandRequestId) {
+          return
+        }
+        this.sendToSuperPanel('super-panel-window-commands-data', data)
+      }
+    )
   }
 }
 

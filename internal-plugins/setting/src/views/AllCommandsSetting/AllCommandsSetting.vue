@@ -2,19 +2,44 @@
 import { computed, onMounted, ref } from 'vue'
 import settingsFillIcon from '@/assets/image/settings-fill.png'
 import { weightedSearch } from '@/utils'
-import { AdaptiveIcon, CommandTag, FeatureCard, TagDropdown, CommandCard } from '@/components'
+import {
+  AdaptiveIcon,
+  CommandTag,
+  FeatureCard,
+  TagDropdown,
+  CommandCard,
+  MatchCommandDetailDialog
+} from '@/components'
 import type { TagDropdownMenuItem } from '@/components'
-import { useZtoolsSubInput } from '@/composables'
+import { usePluginCommandActions, useZtoolsSubInput } from '@/composables'
 import {
   jumpFunctionShortcutsSetting,
   type ShortcutsSettingAliasDraftTarget
 } from '@/views/ShortcutsSetting/ShortcutsSetting'
-import { getCommandId as _getCommandId } from '@shared/commandShared'
+import {
+  DIRECT_APP_ALIAS_GROUP_KEY,
+  DIRECT_APP_ALIAS_GROUP_TITLE,
+  LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
+  LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
+  getCommandId as _getCommandId,
+  getLegacyDirectAppCommandId
+} from '@shared/commandShared'
 
 // 定义 Command 类型（从 commandDataStore 复制）
 export type CommandType = 'direct' | 'plugin' | 'builtin'
 export type CommandSubType = 'app' | 'system-setting' | 'local-shortcut'
-export type CommandCmdType = 'text' | 'regex' | 'over'
+export type CommandCmdType = 'text' | 'regex' | 'over' | 'img' | 'files' | 'window'
+
+type MatchCmd = {
+  type: string
+  match: string | Record<string, any>
+  exclude?: string
+  minLength?: number
+  maxLength?: number
+  fileType?: 'file' | 'directory'
+  extensions?: string[]
+  [key: string]: any
+}
 
 export interface Command {
   name: string
@@ -26,11 +51,26 @@ export interface Command {
   pinyinAbbr?: string
   featureCode?: string
   pluginExplain?: string
+  pluginName?: string
+  pluginTitle?: string
   cmdType?: CommandCmdType
-  matchCmd?: {
-    type: string
-    match: string
-  }
+  matchCmd?: MatchCmd
+}
+
+interface Feature {
+  code: string
+  name: string
+  explain: string
+  icon: string
+  textCmds: {
+    text: string
+    name: string
+  }[]
+  matchCmds: {
+    type: CommandCmdType
+    match: MatchCmd
+    name: string
+  }[]
 }
 
 interface Source {
@@ -51,183 +91,79 @@ const plugins = ref<any[]>([])
 const selectedSource = ref<Source | null>(null)
 const activeTab = ref<'text' | 'match'>('text')
 
-// 禁用指令列表
-const disabledCommands = ref<string[]>([])
-const DISABLED_COMMANDS_KEY = 'disable-commands'
-
-// 超级面板固定列表
-const superPanelPinned = ref<any[]>([])
-
-// 搜索窗口固定列表
-const searchPinned = ref<any[]>([])
-const SEARCH_PINNED_KEY = 'pinned-commands'
-
-// 生成指令唯一标识
-// 格式: pluginName:featureCode:cmdName:cmdType
+// 生成指令唯一标识（direct/app 用）
 function getCommandId(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string,
-  cmdType: string
+  command: Pick<Command, 'name' | 'path' | 'type' | 'subType' | 'featureCode' | 'cmdType'> & {
+    pluginName?: string
+  }
 ): string {
   return _getCommandId({
-    pluginName,
-    featureCode,
-    name: cmdName,
-    cmdType
+    type: command.type,
+    subType: command.subType,
+    path: command.path,
+    pluginName: command.pluginName,
+    featureCode: command.featureCode,
+    name: command.name,
+    cmdType: command.cmdType
   })
 }
 
-function buildAliasDraftTarget(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string
-): ShortcutsSettingAliasDraftTarget {
-  const pluginTitle = selectedSource.value?.title || pluginName
-  const commandIcon = commands.value.find(
-    (command) =>
-      command.path === selectedSource.value?.path &&
-      command.featureCode === featureCode &&
-      command.name === cmdName &&
-      command.cmdType === 'text'
-  )?.icon
+function isDirectAppCommand(cmd: Command): boolean {
+  return cmd.type === 'direct' && (cmd.subType === 'app' || cmd.subType === 'local-shortcut')
+}
 
-  // 路由状态只保留 alias 草稿所需的最小字段，避免把完整 command 对象塞进 history state
+function buildAppAliasDraftTarget(cmd: Command): ShortcutsSettingAliasDraftTarget {
+  const isLocalShortcut = cmd.subType === 'local-shortcut'
+  const groupKey = isLocalShortcut ? LOCAL_SHORTCUT_ALIAS_GROUP_KEY : DIRECT_APP_ALIAS_GROUP_KEY
+  const groupTitle = isLocalShortcut
+    ? LOCAL_SHORTCUT_ALIAS_GROUP_TITLE
+    : DIRECT_APP_ALIAS_GROUP_TITLE
+
   return {
-    commandId: getCommandId(pluginName, featureCode, cmdName, 'text'),
-    pluginName,
-    pluginTitle,
-    featureCode,
-    cmdName,
+    commandId: getCommandId(cmd),
+    type: 'direct',
+    subType: cmd.subType as 'app' | 'local-shortcut',
+    path: cmd.path,
+    groupKey,
+    groupTitle,
+    featureCode: cmd.path || '',
+    subtitle: cmd.path || '',
+    pluginName: groupKey,
+    pluginTitle: groupTitle,
+    cmdName: cmd.name,
     cmdType: 'text',
-    icon: commandIcon || selectedSource.value?.logo
+    icon: cmd.icon
   }
 }
 
-// 检查指令是否被禁用
-function isCommandDisabled(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string,
-  cmdType: string
-): boolean {
-  const id = getCommandId(pluginName, featureCode, cmdName, cmdType)
-  return disabledCommands.value.includes(id)
+function isDirectAppCommandDisabled(cmd: Command): boolean {
+  const nextId = getCommandId(cmd)
+  const legacyId = getLegacyDirectAppCommandId(cmd.name, cmd.cmdType || 'text')
+  return disabledCommands.value.includes(nextId) || disabledCommands.value.includes(legacyId)
 }
 
-// 切换指令禁用状态
-async function toggleCommandDisabled(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string,
-  cmdType: string
-): Promise<void> {
-  const id = getCommandId(pluginName, featureCode, cmdName, cmdType)
-  const index = disabledCommands.value.indexOf(id)
+async function toggleDirectAppCommandDisabled(cmd: Command): Promise<void> {
+  const nextId = getCommandId(cmd)
+  const legacyId = getLegacyDirectAppCommandId(cmd.name, cmd.cmdType || 'text')
+  const nextIndex = disabledCommands.value.indexOf(nextId)
+  const legacyIndex = disabledCommands.value.indexOf(legacyId)
+  const isDisabled = nextIndex !== -1 || legacyIndex !== -1
 
-  if (index === -1) {
-    // 添加到禁用列表
-    disabledCommands.value.push(id)
+  if (isDisabled) {
+    disabledCommands.value = disabledCommands.value.filter((id) => id !== nextId && id !== legacyId)
   } else {
-    // 从禁用列表移除
-    disabledCommands.value.splice(index, 1)
+    disabledCommands.value = [...disabledCommands.value.filter((id) => id !== legacyId), nextId]
   }
 
-  // 保存到数据库
   await saveDisabledCommands()
 }
 
-// 保存禁用指令列表到数据库
-async function saveDisabledCommands(): Promise<void> {
-  try {
-    // 将 Vue 响应式数组转换为普通数组，避免 IPC 克隆错误
-    const plainArray = [...disabledCommands.value]
-    await window.ztools.internal.dbPut(DISABLED_COMMANDS_KEY, plainArray)
-    // 通知主渲染进程禁用指令列表已更改
-    await window.ztools.internal.notifyDisabledCommandsChanged()
-  } catch (error) {
-    console.error('保存禁用指令列表失败:', error)
-  }
-}
-
-// 加载禁用指令列表
-async function loadDisabledCommands(): Promise<void> {
-  try {
-    const data = await window.ztools.internal.dbGet(DISABLED_COMMANDS_KEY)
-    if (data && Array.isArray(data)) {
-      disabledCommands.value = data
-    }
-  } catch (error) {
-    console.error('加载禁用指令列表失败:', error)
-  }
-}
-
-// 加载超级面板固定列表
-async function loadSuperPanelPinned(): Promise<void> {
-  try {
-    superPanelPinned.value = await window.ztools.internal.getSuperPanelPinned()
-  } catch (error) {
-    console.error('加载超级面板固定列表失败:', error)
-  }
-}
-
-// 检查指令是否已固定到超级面板
-function isPinnedToSuperPanel(pluginName: string, featureCode: string, cmdName: string): boolean {
-  return superPanelPinned.value.some(
-    (item) =>
-      item.name === cmdName && item.featureCode === featureCode && item.pluginName === pluginName
-  )
-}
-
-// 检查系统应用是否已固定到超级面板（基于 path + name 匹配）
 function isAppPinnedToSuperPanel(cmd: Command): boolean {
   return superPanelPinned.value.some(
     (item) => item.path === cmd.path && item.name === cmd.name && item.type === 'direct'
   )
 }
 
-// 固定/取消固定到超级面板
-async function toggleSuperPanelPin(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string
-): Promise<void> {
-  const isPinned = isPinnedToSuperPanel(pluginName, featureCode, cmdName)
-
-  if (isPinned) {
-    // 取消固定 - 需要找到对应的 path
-    const item = superPanelPinned.value.find(
-      (i) => i.name === cmdName && i.featureCode === featureCode && i.pluginName === pluginName
-    )
-    if (item) {
-      await window.ztools.internal.unpinSuperPanelCommand(item.path, item.featureCode)
-    }
-  } else {
-    // 查找对应的指令信息
-    const command = commands.value.find(
-      (c) =>
-        c.path === selectedSource.value?.path && c.featureCode === featureCode && c.name === cmdName
-    )
-
-    if (command) {
-      await window.ztools.internal.pinToSuperPanel({
-        name: command.name,
-        path: command.path || '',
-        icon: command.icon || '',
-        type: command.type,
-        featureCode: command.featureCode || '',
-        pluginName: pluginName,
-        pluginExplain: command.pluginExplain || '',
-        cmdType: command.cmdType || 'text'
-      })
-    }
-  }
-
-  // 刷新本地缓存
-  await loadSuperPanelPinned()
-}
-
-// 固定/取消固定系统应用到超级面板
 async function toggleAppSuperPanelPin(cmd: Command): Promise<void> {
   const isPinned = isAppPinnedToSuperPanel(cmd)
 
@@ -246,62 +182,13 @@ async function toggleAppSuperPanelPin(cmd: Command): Promise<void> {
     })
   }
 
-  // 刷新本地缓存
   await loadSuperPanelPinned()
 }
 
-// 加载搜索窗口固定列表
-async function loadSearchPinned(): Promise<void> {
-  try {
-    const data = await window.ztools.internal.dbGet(SEARCH_PINNED_KEY)
-    if (data && Array.isArray(data)) {
-      searchPinned.value = data
-    }
-  } catch (error) {
-    console.error('加载搜索固定列表失败:', error)
-  }
-}
-
-// 检查指令是否已固定到搜索窗口
-function isPinnedToSearch(featureCode: string): boolean {
-  return searchPinned.value.some(
-    (item) => item.path === selectedSource.value?.path && item.featureCode === featureCode
-  )
-}
-
-// 检查系统应用是否已固定到搜索窗口（基于 path + name 匹配）
 function isAppPinnedToSearch(cmd: Command): boolean {
   return searchPinned.value.some((item) => item.path === cmd.path && item.name === cmd.name)
 }
 
-// 固定/取消固定到搜索窗口
-async function toggleSearchPin(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string
-): Promise<void> {
-  const pinned = isPinnedToSearch(featureCode)
-
-  if (pinned) {
-    // 取消固定
-    await window.ztools.internal.unpinApp(selectedSource.value?.path || '', featureCode, cmdName)
-  } else {
-    // 查找对应的指令信息
-    const command = commands.value.find(
-      (c) =>
-        c.path === selectedSource.value?.path && c.featureCode === featureCode && c.name === cmdName
-    )
-
-    if (command) {
-      await window.ztools.internal.pinApp(JSON.parse(JSON.stringify(command)))
-    }
-  }
-
-  // 重新加载固定列表
-  await loadSearchPinned()
-}
-
-// 固定/取消固定系统应用到搜索窗口
 async function toggleAppSearchPin(cmd: Command): Promise<void> {
   const pinned = isAppPinnedToSearch(cmd)
 
@@ -314,21 +201,24 @@ async function toggleAppSearchPin(cmd: Command): Promise<void> {
   await loadSearchPinned()
 }
 
-// 系统应用下拉菜单项
 function getAppMenuItems(cmd: Command): TagDropdownMenuItem[] {
   const items: TagDropdownMenuItem[] = []
-  // 与 commandUtils.getCommandId 格式一致：pluginName:featureCode:name:cmdType
-  const cmdId = getCommandId('', '', cmd.name, cmd.cmdType || 'text')
-  const disabled = disabledCommands.value.includes(cmdId)
+  const disabled = isDirectAppCommandDisabled(cmd)
 
-  // 打开应用
   items.push({
     key: 'open',
     label: '打开应用',
     icon: 'i-z-play'
   })
 
-  // 固定到超级面板
+  if (isDirectAppCommand(cmd)) {
+    items.push({
+      key: 'custom-alias',
+      label: '自定义别名',
+      icon: 'i-z-alias'
+    })
+  }
+
   const superPinned = isAppPinnedToSuperPanel(cmd)
   items.push({
     key: 'pin-super-panel',
@@ -336,7 +226,6 @@ function getAppMenuItems(cmd: Command): TagDropdownMenuItem[] {
     icon: 'i-z-pin'
   })
 
-  // 固定到搜索窗口
   const pinned = isAppPinnedToSearch(cmd)
   items.push({
     key: 'pin-search',
@@ -344,21 +233,27 @@ function getAppMenuItems(cmd: Command): TagDropdownMenuItem[] {
     icon: 'i-z-pin'
   })
 
-  // 启用/禁用指令
   items.push({
     key: 'toggle',
     label: disabled ? '启用指令' : '禁用指令',
-    icon: disabled ? 'check' : 'ban',
+    icon: disabled ? 'i-z-check' : 'i-z-ban',
     danger: !disabled
   })
 
   return items
 }
 
-// 处理系统应用下拉菜单选择
+function openAppAliasShortcut(cmd: Command): void {
+  if (!isDirectAppCommand(cmd)) return
+
+  jumpFunctionShortcutsSetting({
+    tab: 'alias',
+    draftTarget: buildAppAliasDraftTarget(cmd)
+  })
+}
+
 async function handleAppMenuSelect(key: string, cmd: Command): Promise<void> {
   if (key === 'open') {
-    // 打开应用
     try {
       await window.ztools.internal.launch({
         path: cmd.path || '',
@@ -369,160 +264,15 @@ async function handleAppMenuSelect(key: string, cmd: Command): Promise<void> {
     } catch (error) {
       console.error('打开应用失败:', error)
     }
+  } else if (key === 'custom-alias') {
+    if (!isDirectAppCommand(cmd)) return
+    openAppAliasShortcut(cmd)
   } else if (key === 'pin-super-panel') {
     await toggleAppSuperPanelPin(cmd)
   } else if (key === 'pin-search') {
     await toggleAppSearchPin(cmd)
   } else if (key === 'toggle') {
-    const cmdId = getCommandId('', '', cmd.name, cmd.cmdType || 'text')
-    const index = disabledCommands.value.indexOf(cmdId)
-    if (index === -1) {
-      disabledCommands.value.push(cmdId)
-    } else {
-      disabledCommands.value.splice(index, 1)
-    }
-    await saveDisabledCommands()
-  }
-}
-
-// 下拉菜单项
-function getMenuItems(
-  isDisabled: boolean,
-  cmdType?: string,
-  pluginName?: string,
-  featureCode?: string,
-  cmdName?: string
-): TagDropdownMenuItem[] {
-  // @unocss-include
-  const items: TagDropdownMenuItem[] = []
-
-  // 只有功能指令（text 类型）才显示"打开指令"
-  if (cmdType === 'text') {
-    items.push({
-      key: 'open',
-      label: '打开指令',
-      icon: 'i-z-play'
-    })
-
-    // 功能指令支持固定到超级面板
-    if (pluginName && featureCode && cmdName) {
-      const pinned = isPinnedToSuperPanel(pluginName, featureCode, cmdName)
-      items.push({
-        key: 'pin-super-panel',
-        label: pinned ? '取消固定超级面板' : '固定到超级面板',
-        icon: 'i-z-pin'
-      })
-
-      // 固定到搜索窗口
-      const searchPinnedState = isPinnedToSearch(featureCode)
-      items.push({
-        key: 'pin-search',
-        label: searchPinnedState ? '取消固定搜索' : '固定到搜索',
-        icon: 'i-z-pin'
-      })
-
-      // 设置全局快捷键
-      items.push({
-        key: 'set-global-shortcut',
-        label: '设置全局快捷键',
-        icon: 'i-z-keyboard'
-      })
-
-      // alias 只对插件文本指令开放；direct / builtin / regex 等类型不走这条设置路径
-      items.push({
-        key: 'custom-alias',
-        label: '自定义别名',
-        icon: 'i-z-alias'
-      })
-    }
-  }
-
-  // 启用/禁用指令（所有类型都支持）
-  items.push({
-    key: 'toggle',
-    label: isDisabled ? '启用指令' : '禁用指令',
-    icon: isDisabled ? 'i-z-check' : 'i-z-ban',
-    danger: !isDisabled
-  })
-
-  return items
-}
-
-function openAliasShortcut(pluginName: string, featureCode: string, cmdName: string): void {
-  // 统一从“所有指令”跳转到 alias tab，并预先带上当前指令作为草稿目标
-  jumpFunctionShortcutsSetting({
-    tab: 'alias',
-    draftTarget: buildAliasDraftTarget(pluginName, featureCode, cmdName)
-  })
-}
-
-// 处理下拉菜单选择
-async function handleMenuSelect(
-  key: string,
-  pluginName: string,
-  featureCode: string,
-  cmdName: string,
-  cmdType: string
-): Promise<void> {
-  if (key === 'toggle') {
-    toggleCommandDisabled(pluginName, featureCode, cmdName, cmdType)
-  } else if (key === 'open') {
-    // 打开指令
-    await openCommand(pluginName, featureCode, cmdName, cmdType)
-  } else if (key === 'pin-super-panel') {
-    // 固定/取消固定到超级面板
-    await toggleSuperPanelPin(pluginName, featureCode, cmdName)
-  } else if (key === 'pin-search') {
-    // 固定/取消固定到搜索窗口
-    await toggleSearchPin(pluginName, featureCode, cmdName)
-  } else if (key === 'set-global-shortcut') {
-    // 跳转到全局快捷键页面并打开添加面板，预填目标指令（插件标题/指令名称）
-    const pluginTitle = selectedSource.value?.title || pluginName
-    jumpFunctionShortcutsSetting({
-      payload: `${pluginTitle}/${cmdName}`
-    })
-  } else if (key === 'custom-alias') {
-    // 这里只负责导航到设置页，不直接做 alias 持久化
-    openAliasShortcut(pluginName, featureCode, cmdName)
-  }
-}
-
-// 打开指令
-async function openCommand(
-  pluginName: string,
-  featureCode: string,
-  cmdName: string,
-  cmdType: string
-): Promise<void> {
-  try {
-    // 查找对应的指令
-    const command = commands.value.find(
-      (c) =>
-        c.path === selectedSource.value?.path &&
-        c.featureCode === featureCode &&
-        c.name === cmdName &&
-        c.cmdType === cmdType
-    )
-
-    if (!command) {
-      console.error('未找到指令:', { pluginName, featureCode, cmdName, cmdType })
-      return
-    }
-
-    console.log('打开指令:', command)
-
-    // 启动指令（使用内置插件 API）
-    await window.ztools.internal.launch({
-      path: command.path || '',
-      type: command.type,
-      featureCode: command.featureCode,
-      name: command.name,
-      param: {
-        payload: '' // 功能指令默认空 payload
-      }
-    })
-  } catch (error) {
-    console.error('打开指令失败:', error)
+    await toggleDirectAppCommandDisabled(cmd)
   }
 }
 
@@ -536,12 +286,12 @@ function isInternalPlugin(pluginName: string): boolean {
 
 // 内置插件列表
 const internalPlugins = computed(() => {
-  return plugins.value.filter((p) => isInternalPlugin(p.name))
+  return plugins.value.filter((p) => isInternalPlugin(p.name) && pluginMatchesQuery(p))
 })
 
 // 第三方插件列表
 const thirdPartyPlugins = computed(() => {
-  return plugins.value.filter((p) => !isInternalPlugin(p.name))
+  return plugins.value.filter((p) => !isInternalPlugin(p.name) && pluginMatchesQuery(p))
 })
 
 // 所有指令
@@ -550,63 +300,161 @@ const allRegexCommands = computed(() => regexCommands.value)
 
 // 统计
 const appCount = computed(
-  () => allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'app').length
+  () => getFilteredSystemCommandsForSource({ subType: 'app', name: '系统应用' }).length
 )
 
 const settingCount = computed(
-  () =>
-    allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'system-setting').length
+  () => getFilteredSystemCommandsForSource({ subType: 'system-setting', name: '系统设置' }).length
 )
 
 const localShortcutCount = computed(
-  () =>
-    allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'local-shortcut').length
+  () => getFilteredSystemCommandsForSource({ subType: 'local-shortcut', name: '本地启动' }).length
 )
+
+const { value: searchQuery } = useZtoolsSubInput('', '搜索指令...')
+const normalizedSearchQuery = computed(() => (searchQuery.value || '').trim().toLowerCase())
+const isSearching = computed(() => normalizedSearchQuery.value.length > 0)
+
+function includesQuery(value: unknown, query = normalizedSearchQuery.value): boolean {
+  if (!query) return true
+  return String(value || '')
+    .toLowerCase()
+    .includes(query)
+}
+
+function anyIncludesQuery(values: unknown[], query = normalizedSearchQuery.value): boolean {
+  if (!query) return true
+  return values.some((value) => includesQuery(value, query))
+}
+
+function systemSourceCommands(source: Source): Command[] {
+  if (source.subType === 'app') {
+    return allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'app')
+  }
+  if (source.subType === 'system-setting') {
+    return allCommands.value
+      .filter((c) => c.type === 'direct' && c.subType === 'system-setting')
+      .map((cmd) => ({
+        ...cmd,
+        icon: cmd.icon || settingsFillIcon
+      }))
+  }
+  if (source.subType === 'local-shortcut') {
+    return allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'local-shortcut')
+  }
+  return []
+}
+
+function getFilteredSystemCommandsForSource(source: Source): Command[] {
+  return weightedSearch(systemSourceCommands(source), searchQuery.value || '', [
+    { value: (c) => c.name || '', weight: 10 },
+    { value: (c) => c.path || '', weight: 3 }
+  ])
+}
+
+function commandMatchesQuery(command: Command, plugin?: any): boolean {
+  return anyIncludesQuery([
+    command.name,
+    command.path,
+    command.featureCode,
+    command.pluginExplain,
+    command.pluginName,
+    command.pluginTitle,
+    command.matchCmd?.type,
+    command.matchCmd?.label,
+    command.matchCmd?.match,
+    plugin?.name,
+    plugin?.title,
+    plugin?.description
+  ])
+}
+
+function pluginMatchesQuery(plugin: any): boolean {
+  if (!isSearching.value) return true
+
+  return (
+    anyIncludesQuery([plugin.name, plugin.title, plugin.description]) ||
+    allCommands.value.some(
+      (command) =>
+        command.type === 'plugin' &&
+        command.path === plugin.path &&
+        commandMatchesQuery(command, plugin)
+    ) ||
+    allRegexCommands.value.some(
+      (command) => command.path === plugin.path && commandMatchesQuery(command, plugin)
+    )
+  )
+}
+
+function sourceHasSearchResults(source: Source): boolean {
+  if (!isSearching.value) return true
+  if (source.subType) {
+    return getFilteredSystemCommandsForSource(source).length > 0
+  }
+  return pluginMatchesQuery(source)
+}
+
+const visibleSources = computed<Source[]>(() => {
+  const sources: Source[] = []
+  if (appCount.value > 0) sources.push({ subType: 'app', name: '系统应用' })
+  if (settingCount.value > 0) sources.push({ subType: 'system-setting', name: '系统设置' })
+  if (localShortcutCount.value > 0) sources.push({ subType: 'local-shortcut', name: '本地启动' })
+  sources.push(...internalPlugins.value, ...thirdPartyPlugins.value)
+  return sources
+})
+
+const activeSource = computed<Source | null>(() => {
+  if (!isSearching.value) return selectedSource.value
+  if (selectedSource.value && sourceHasSearchResults(selectedSource.value)) {
+    return selectedSource.value
+  }
+  return visibleSources.value[0] || null
+})
+
+function getCurrentSource(): Source | null {
+  return activeSource.value || selectedSource.value
+}
+
+// 插件指令操作（共享逻辑）+ 与 direct/app 共享的禁用/固定状态
+const {
+  // 共享状态（direct/app 复用同一份）
+  disabledCommands,
+  superPanelPinned,
+  searchPinned,
+  saveDisabledCommands,
+  loadSuperPanelPinned,
+  loadSearchPinned,
+  // 加载
+  loadAll,
+  loadPluginCommands,
+  // 插件指令
+  isCommandDisabled,
+  getMenuItems,
+  handleMenuSelect,
+  handleMatchMenuSelect,
+  // 匹配指令详情
+  selectedMatchCommand,
+  selectedMatchCommandDisabled,
+  closeMatchCommandDetail,
+  toggleSelectedMatchCommandDisabled
+} = usePluginCommandActions({
+  getPluginName: () => getCurrentSource()?.name,
+  getPluginPath: () => getCurrentSource()?.path,
+  getPluginTitle: () => getCurrentSource()?.title || getCurrentSource()?.name
+})
 
 // 当前选中来源的指令（系统应用/设置/本地启动）
 const systemCommands = computed(() => {
-  if (!selectedSource.value) return []
-
-  const source = selectedSource.value
-
-  let filteredCommands: Command[] = []
-
-  if (source.subType === 'app') {
-    filteredCommands = allCommands.value.filter((c) => c.type === 'direct' && c.subType === 'app')
-  } else if (source.subType === 'system-setting') {
-    filteredCommands = allCommands.value.filter(
-      (c) => c.type === 'direct' && c.subType === 'system-setting'
-    )
-    // 为系统设置添加统一图标
-    filteredCommands = filteredCommands.map((cmd) => ({
-      ...cmd,
-      icon: cmd.icon || settingsFillIcon
-    }))
-  } else if (source.subType === 'local-shortcut') {
-    filteredCommands = allCommands.value.filter(
-      (c) => c.type === 'direct' && c.subType === 'local-shortcut'
-    )
-  }
-
-  return filteredCommands
+  if (!activeSource.value) return []
+  return systemSourceCommands(activeSource.value)
 })
 
 // 按 feature 分组的插件功能
 const groupedFeatures = computed(() => {
-  if (!selectedSource.value || !selectedSource.value.path) return []
+  if (!activeSource.value || !activeSource.value.path) return []
 
-  const source = selectedSource.value
-  const featureMap = new Map<
-    string,
-    {
-      code: string
-      name: string
-      explain: string
-      icon: string
-      textCmds: any[]
-      matchCmds: any[]
-    }
-  >()
+  const source = activeSource.value
+  const featureMap = new Map<string, Feature>()
 
   // 收集功能指令
   allCommands.value
@@ -650,7 +498,8 @@ const groupedFeatures = computed(() => {
       }
       const feature = featureMap.get(key)!
       feature.matchCmds.push({
-        type: cmd.cmdType,
+        // regexCommand 的 cmdType 一定存在
+        type: cmd.cmdType!,
         match: cmd.matchCmd || { type: '', match: '' },
         name: cmd.name
       })
@@ -658,8 +507,6 @@ const groupedFeatures = computed(() => {
 
   return Array.from(featureMap.values())
 })
-
-const { value: searchQuery } = useZtoolsSubInput('', '搜索指令...')
 
 const filteredSystemCommands = computed(() =>
   weightedSearch(systemCommands.value, searchQuery.value || '', [
@@ -673,11 +520,18 @@ const filteredGroupedFeatures = computed(() => {
   const query = (searchQuery.value || '').trim().toLowerCase()
   if (!query) return groupedFeatures.value
   return groupedFeatures.value
-    .map((feature) => ({
-      ...feature,
-      textCmds: feature.textCmds.filter((cmd) => (cmd.name || '').toLowerCase().includes(query)),
-      matchCmds: feature.matchCmds.filter((cmd) => (cmd.name || '').toLowerCase().includes(query))
-    }))
+    .map((feature) => {
+      const featureMatched = anyIncludesQuery([feature.code, feature.name, feature.explain], query)
+      if (featureMatched) return feature
+
+      return {
+        ...feature,
+        textCmds: feature.textCmds.filter((cmd) => anyIncludesQuery([cmd.name], query)),
+        matchCmds: feature.matchCmds.filter((cmd) =>
+          anyIncludesQuery([cmd.name, cmd.type, cmd.match?.type, cmd.match?.match], query)
+        )
+      }
+    })
     .filter((f) => f.textCmds.length > 0 || f.matchCmds.length > 0)
 })
 
@@ -687,9 +541,9 @@ const hasCommands = computed(
 
 const textFeaturesCount = computed(() => {
   if (
-    selectedSource.value?.subType === 'app' ||
-    selectedSource.value?.subType === 'system-setting' ||
-    selectedSource.value?.subType === 'local-shortcut'
+    activeSource.value?.subType === 'app' ||
+    activeSource.value?.subType === 'system-setting' ||
+    activeSource.value?.subType === 'local-shortcut'
   ) {
     return filteredSystemCommands.value.length
   }
@@ -741,17 +595,18 @@ async function loadCommands(): Promise<void> {
 function selectSource(source: Source): void {
   selectedSource.value = source
   activeTab.value = 'text'
-  // 切换来源时清空搜索框
-  window.ztools.setSubInputValue('')
+  // 切换来源后刷新指令快照：插件来源加载其 canonical 指令（供打开/固定/别名取 icon 等运行时字段），
+  // 非插件来源（如系统应用）则清空缓存，避免残留上一个插件的数据。
+  void loadPluginCommands()
 }
 
 // 初始化
 onMounted(async () => {
   loading.value = true
   try {
-    // 并行加载禁用指令和超级面板固定列表（互不依赖）
-    await Promise.all([loadDisabledCommands(), loadSuperPanelPinned(), loadSearchPinned()])
-    // 加载指令数据（内含 plugins，无需再单独请求）
+    // 并行加载禁用指令、超级面板固定、搜索固定，以及插件指令快照
+    await loadAll()
+    // 加载指令数据（内含 plugins，用于列表展示与搜索过滤）
     await loadCommands()
     // 默认选中系统应用
     if (appCount.value > 0) {
@@ -783,7 +638,8 @@ onMounted(async () => {
 
         <!-- 系统应用 -->
         <div
-          :class="['source-item', { active: selectedSource?.subType === 'app' }]"
+          v-if="appCount > 0"
+          :class="['source-item', { active: activeSource?.subType === 'app' }]"
           @click="selectSource({ subType: 'app', name: '系统应用' })"
         >
           <div class="i-z-monitor source-icon source-svg-icon font-size-18px" />
@@ -794,7 +650,7 @@ onMounted(async () => {
         <!-- 系统设置 -->
         <div
           v-if="settingCount > 0"
-          :class="['source-item', { active: selectedSource?.subType === 'system-setting' }]"
+          :class="['source-item', { active: activeSource?.subType === 'system-setting' }]"
           @click="selectSource({ subType: 'system-setting', name: '系统设置' })"
         >
           <div class="i-z-settings source-icon source-svg-icon font-size-18px" />
@@ -805,7 +661,7 @@ onMounted(async () => {
         <!-- 本地启动 -->
         <div
           v-if="localShortcutCount > 0"
-          :class="['source-item', { active: selectedSource?.subType === 'local-shortcut' }]"
+          :class="['source-item', { active: activeSource?.subType === 'local-shortcut' }]"
           @click="selectSource({ subType: 'local-shortcut', name: '本地启动' })"
         >
           <div class="i-z-folder source-icon source-svg-icon font-size-18px" />
@@ -817,7 +673,7 @@ onMounted(async () => {
         <div
           v-for="plugin in internalPlugins"
           :key="plugin.path"
-          :class="['source-item', { active: selectedSource?.path === plugin.path }]"
+          :class="['source-item', { active: activeSource?.path === plugin.path }]"
           @click="selectSource(plugin)"
         >
           <AdaptiveIcon
@@ -826,7 +682,7 @@ onMounted(async () => {
             class="source-icon plugin-icon"
             draggable="false"
           />
-          <span v-else class="source-icon">🧩</span>
+          <div v-else class="i-z-plugin source-icon source-svg-icon" />
           <span class="source-name">{{ plugin.title }}</span>
           <span class="source-badge">{{ getPluginCommandCount(plugin) }}</span>
         </div>
@@ -840,7 +696,7 @@ onMounted(async () => {
         <div
           v-for="plugin in thirdPartyPlugins"
           :key="plugin.path"
-          :class="['source-item', { active: selectedSource?.path === plugin.path }]"
+          :class="['source-item', { active: activeSource?.path === plugin.path }]"
           @click="selectSource(plugin)"
         >
           <AdaptiveIcon
@@ -849,7 +705,7 @@ onMounted(async () => {
             class="source-icon plugin-icon"
             draggable="false"
           />
-          <span v-else class="source-icon">🧩</span>
+          <div v-else class="i-z-plugin source-icon source-svg-icon" />
           <span class="source-name">{{ plugin.title || plugin.name }}</span>
           <span class="source-badge">{{ getPluginCommandCount(plugin) }}</span>
         </div>
@@ -882,24 +738,24 @@ onMounted(async () => {
       <!-- 指令列表 -->
       <div class="commands-content">
         <!-- 未选择来源 -->
-        <div v-if="!selectedSource" class="empty-state">
-          <span class="empty-icon">📋</span>
-          <p>从左侧选择一个来源查看指令</p>
+        <div v-if="!activeSource" class="empty-state">
+          <div class="i-z-search empty-icon" />
+          <p>{{ isSearching ? '暂无匹配指令' : '从左侧选择一个来源查看指令' }}</p>
         </div>
 
         <!-- 功能指令 Tab -->
         <div v-else-if="activeTab === 'text'" class="command-list">
           <div v-if="textFeaturesCount === 0" class="empty-state">
-            <span class="empty-icon">🔍</span>
+            <div class="i-z-search empty-icon" />
             <p>暂无功能指令</p>
           </div>
 
           <!-- 系统应用/设置/本地启动：单个显示 -->
           <template
             v-if="
-              selectedSource?.subType === 'app' ||
-              selectedSource?.subType === 'system-setting' ||
-              selectedSource?.subType === 'local-shortcut'
+              activeSource?.subType === 'app' ||
+              activeSource?.subType === 'system-setting' ||
+              activeSource?.subType === 'local-shortcut'
             "
           >
             <CommandCard v-for="(cmd, index) in filteredSystemCommands" :key="index" :command="cmd">
@@ -928,9 +784,9 @@ onMounted(async () => {
                 <TagDropdown
                   :menu-items="
                     getMenuItems(
-                      isCommandDisabled(selectedSource?.name || '', feature.code, cmd.name, 'text'),
+                      isCommandDisabled(activeSource?.name || '', feature.code, cmd.name, 'text'),
                       'text',
-                      selectedSource?.name || '',
+                      activeSource?.name || '',
                       feature.code,
                       cmd.name
                     )
@@ -939,7 +795,7 @@ onMounted(async () => {
                     (key) =>
                       handleMenuSelect(
                         key,
-                        selectedSource?.name || '',
+                        activeSource?.name || '',
                         feature.code,
                         cmd.name,
                         'text'
@@ -949,7 +805,7 @@ onMounted(async () => {
                   <CommandTag
                     :command="cmd"
                     :disabled="
-                      isCommandDisabled(selectedSource?.name || '', feature.code, cmd.name, 'text')
+                      isCommandDisabled(activeSource?.name || '', feature.code, cmd.name, 'text')
                     "
                     show-arrow
                   />
@@ -962,7 +818,7 @@ onMounted(async () => {
         <!-- 匹配指令 Tab -->
         <div v-else-if="activeTab === 'match'" class="command-list">
           <div v-if="matchFeaturesCount === 0" class="empty-state">
-            <span class="empty-icon">🔍</span>
+            <div class="i-z-search empty-icon" />
             <p>暂无匹配指令</p>
           </div>
 
@@ -978,25 +834,19 @@ onMounted(async () => {
               :key="idx"
               :menu-items="
                 getMenuItems(
-                  isCommandDisabled(selectedSource?.name || '', feature.code, cmd.name, cmd.type),
-                  cmd.type
+                  isCommandDisabled(activeSource?.name || '', feature.code, cmd.name, cmd.type),
+                  cmd.type,
+                  activeSource?.name || '',
+                  feature.code,
+                  cmd.name
                 )
               "
-              @select="
-                (key) =>
-                  handleMenuSelect(
-                    key,
-                    selectedSource?.name || '',
-                    feature.code,
-                    cmd.name,
-                    cmd.type
-                  )
-              "
+              @select="(key) => handleMatchMenuSelect(key, feature, cmd)"
             >
               <CommandTag
                 :command="cmd"
                 :disabled="
-                  isCommandDisabled(selectedSource?.name || '', feature.code, cmd.name, cmd.type)
+                  isCommandDisabled(activeSource?.name || '', feature.code, cmd.name, cmd.type)
                 "
                 show-arrow
               />
@@ -1005,6 +855,15 @@ onMounted(async () => {
         </div>
       </div>
     </div>
+
+    <MatchCommandDetailDialog
+      :visible="!!selectedMatchCommand"
+      :command="selectedMatchCommand?.command"
+      :disabled="selectedMatchCommandDisabled"
+      show-toggle-disabled
+      @close="closeMatchCommandDetail"
+      @toggle-disabled="toggleSelectedMatchCommandDisabled"
+    />
   </div>
 </template>
 
@@ -1530,9 +1389,12 @@ onMounted(async () => {
 }
 
 .empty-icon {
-  font-size: 48px;
+  width: 56px;
+  height: 56px;
+  font-size: 56px;
   margin-bottom: 16px;
   opacity: 0.5;
+  color: var(--text-secondary);
 }
 
 .empty-state p {

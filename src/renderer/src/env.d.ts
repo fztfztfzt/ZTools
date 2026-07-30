@@ -1,4 +1,8 @@
+/// <reference types="vite-svg-loader" />
+
 // Ambient type declarations for renderer, so TS knows window.ztools
+
+import type { CommonKeyboardModifier } from '@renderer/utils/convertKeyboardEvent'
 
 /**
  * 上次匹配状态接口
@@ -9,6 +13,52 @@ interface LastMatchState {
   pastedFiles: any[] | null
   pastedText: string | null
   timestamp: number
+}
+
+interface SuperPanelWindowInfo {
+  platform?: 'win32' | 'darwin'
+  kind?: 'windows-explorer' | 'windows-file-dialog' | 'mac-finder' | 'mac-file-dialog'
+  preciseTarget?: boolean
+  app?: string
+  title?: string
+  className?: string
+  hwnd?: number
+  windowId?: number
+  finderId?: number
+  bundleId?: string
+  pid?: number
+  path?: string
+  url?: string
+  axRole?: string
+  axSubrole?: string
+}
+
+interface FileLocationWindowInfo extends SuperPanelWindowInfo {}
+
+interface PluginUpdateCheckResult {
+  success: boolean
+  updateAvailable: boolean
+  currentVersion?: string
+  latestVersion?: string
+  plugin?: {
+    name: string
+    version: string
+    title?: string
+    logo?: string
+    updatedAt?: number
+  }
+  reason?: string
+  error?: string
+}
+
+interface PluginMarketDownloadProgress {
+  pluginName: string
+  taskId: string
+  status: 'downloading' | 'installing' | 'success' | 'error' | 'cancelled'
+  progress: number | null
+  receivedBytes?: number
+  totalBytes?: number
+  error?: string
 }
 
 declare global {
@@ -25,7 +75,7 @@ declare global {
       isWindows: () => Promise<boolean>
       launch: (options: {
         path: string
-        type?: 'direct' | 'plugin' | 'file'
+        type?: 'direct' | 'plugin' | 'builtin' | 'file'
         featureCode?: string
         param?: any
         name?: string
@@ -44,13 +94,8 @@ declare global {
       getWindowPosition: () => Promise<{ x: number; y: number }>
       setWindowPosition: (x: number, y: number) => void
       setWindowSizeLock: (lock: boolean) => void
-      setWindowOpacity: (opacity: number) => void
       getWindowMaterial: () => Promise<'mica' | 'acrylic' | 'none'>
-      setTrayIconVisible: (visible: boolean) => Promise<void>
       setWindowMaterial: (material: 'mica' | 'acrylic' | 'none') => Promise<{ success: boolean }>
-      setLaunchAtLogin: (enable: boolean) => Promise<void>
-      getLaunchAtLogin: () => Promise<boolean>
-      setTheme: (theme: string) => Promise<void>
       openExternal: (url: string) => Promise<void>
       copyToClipboard: (text: string) => Promise<void>
       openTerminal: (path: string) => Promise<void>
@@ -72,50 +117,27 @@ declare global {
       ) => Promise<{ success: boolean; error?: string }>
       revealInFinder: (filePath: string) => Promise<void>
       showContextMenu: (menuItems: any[]) => Promise<void>
-      getPlugins: () => Promise<any[]>
       getAllPlugins: () => Promise<any[]>
       getDisabledPlugins: () => Promise<string[]>
-      setPluginDisabled: (
-        pluginPath: string,
-        disabled: boolean
+      setPluginMainPushEnabled: (
+        pluginName: string,
+        enabled: boolean
       ) => Promise<{ success: boolean; error?: string }>
-      importPlugin: () => Promise<{ success: boolean; error?: string }>
-      // 导入开发中的插件工程，可选直接传入 plugin.json 路径
-      importDevPlugin: (pluginJsonPath?: string) => Promise<{ success: boolean; error?: string }>
-      removeDevProject: (pluginName: string) => Promise<{ success: boolean; error?: string }>
-      fetchPluginMarket: () => Promise<{
-        success: boolean
-        data?: any
-        storefront?: any
-        error?: string
-      }>
-      installPluginFromMarket: (plugin: any) => Promise<{
-        success: boolean
-        error?: string
-        plugin?: any
-      }>
-      installPluginFromNpm: (options: {
-        packageName: string
-        useChinaMirror?: boolean
-      }) => Promise<{
-        success: boolean
-        error?: string
-        plugin?: any
-      }>
-      getPluginReadme: (pluginPath: string) => Promise<{
-        success: boolean
-        content?: string
-        error?: string
-      }>
-      getPluginDbData: (pluginName: string) => Promise<{
-        success: boolean
-        data?: Array<{ id: string; data: any; rev?: string; updatedAt?: string }>
-        error?: string
-      }>
-      deletePlugin: (pluginPath: string) => Promise<{ success: boolean; error?: string }>
-      getRunningPlugins: () => Promise<string[]>
-      killPlugin: (pluginPath: string) => Promise<{ success: boolean; error?: string }>
       killPluginAndReturn: (pluginPath: string) => Promise<{ success: boolean; error?: string }>
+      pluginUpdates: {
+        check: (pluginName: string, pluginPath: string) => Promise<PluginUpdateCheckResult>
+        upgrade: (
+          pluginName: string,
+          pluginPath: string
+        ) => Promise<{
+          success: boolean
+          error?: string
+          plugin?: any
+          cancelled?: boolean
+        }>
+        openMarket: (pluginName: string) => Promise<{ success: boolean; error?: string }>
+        onProgress: (callback: (payload: PluginMarketDownloadProgress) => void) => () => void
+      }
       // mainPush 功能
       queryMainPush: (
         pluginPath: string,
@@ -131,12 +153,12 @@ declare global {
       sendInputEvent: (event: {
         type: 'keyDown' | 'keyUp' | 'char' | 'mouseDown' | 'mouseUp' | 'mouseMove'
         keyCode?: string
+        modifiers?: CommonKeyboardModifier[]
         x?: number
         y?: number
         button?: 'left' | 'right' | 'middle'
         clickCount?: number
       }) => Promise<{ success: boolean; error?: string }>
-      selectAvatar: () => Promise<{ success: boolean; path?: string; error?: string }>
       // 历史记录管理
       removeFromHistory: (appPath: string, featureCode?: string, name?: string) => Promise<void>
       // 固定应用管理
@@ -157,6 +179,8 @@ declare global {
             width?: number
             height?: number
             appPath?: string
+            className?: string
+            hwnd?: number
           } | null
         ) => void
       ) => void
@@ -187,7 +211,7 @@ declare global {
       onIpcLaunch: (
         callback: (options: {
           path: string
-          type?: 'app' | 'plugin'
+          type?: 'app' | 'direct' | 'plugin' | 'builtin' | 'file'
           featureCode?: string
           param?: any
           name?: string
@@ -200,9 +224,15 @@ declare global {
       getCurrentShortcut: () => Promise<string>
       registerGlobalShortcut: (
         shortcut: string,
-        target: string
+        target: string,
+        autoCopy?: boolean,
+        preScreenshotOptimization?: boolean
       ) => Promise<{ success: boolean; error?: string }>
       unregisterGlobalShortcut: (shortcut: string) => Promise<{ success: boolean; error?: string }>
+      updateGlobalShortcutConfig: (
+        shortcut: string,
+        config: { autoCopy: boolean; preScreenshotOptimization: boolean }
+      ) => Promise<{ success: boolean; error?: string }>
       // 快捷键录制（临时注册，触发后自动注销）
       startHotkeyRecording: () => Promise<{ success: boolean; error?: string }>
       onHotkeyRecorded: (callback: (shortcut: string) => void) => void
@@ -212,42 +242,23 @@ declare global {
       dbRemove: (bucket: string, doc: any) => Promise<any>
       dbBulkDocs: (bucket: string, docs: any[]) => Promise<any>
       dbAllDocs: (bucket: string, key: string | string[]) => Promise<any>
-      // 插件数据管理
-      getPluginDataStats: () => Promise<{
-        success: boolean
-        data?: Array<{
-          pluginName: string
-          pluginTitle?: string | null
-          isDevelopment: boolean
-          docCount: number
-          attachmentCount: number
-          logo: string | null
-        }>
-        error?: string
-      }>
-      getPluginDocKeys: (pluginName: string) => Promise<{
-        success: boolean
-        data?: Array<{ key: string; type: 'document' | 'attachment' }>
-        error?: string
-      }>
-      getPluginDoc: (
-        pluginName: string,
-        key: string
-      ) => Promise<{
-        success: boolean
-        data?: any
-        type?: 'document' | 'attachment'
-        error?: string
-      }>
-      clearPluginData: (pluginName: string) => Promise<{
-        success: boolean
-        deletedCount?: number
-        error?: string
-      }>
       // 窗口相关
       windowPaste: () => Promise<{ success: boolean; error?: string }>
       onWindowInfoChanged: (
-        callback: (windowInfo: { appName: string; bundleId: string; timestamp: number }) => void
+        callback: (windowInfo: {
+          app: string
+          bundleId?: string
+          pid?: number
+          title?: string
+          x?: number
+          y?: number
+          width?: number
+          height?: number
+          appPath?: string
+          timestamp?: number
+          className?: string
+          hwnd?: number
+        }) => void
       ) => void
       getLastCopiedContent: (timeLimit?: number) => Promise<{
         type: 'text' | 'image' | 'file'
@@ -295,25 +306,28 @@ declare global {
           currentVersion?: string
           latestVersion?: string
           updateInfo?: any
+          migrationRequired?: boolean
+          migrationReasons?: string[]
+          releaseUrl?: string
           error?: string
         }>
-        startUpdate: (updateInfo: any) => Promise<{ success: boolean; error?: string }>
+        showUpdateWindow: () => Promise<{ success: boolean; error?: string }>
+        startUpdate: () => Promise<{ success: boolean; error?: string }>
         installDownloadedUpdate: () => Promise<{ success: boolean; error?: string }>
         getDownloadStatus: () => Promise<{
+          hasUpdate: boolean
           hasDownloaded: boolean
           version?: string
-          changelog?: string[]
+          changelog?: string
+          status?: string
         }>
       }
-      onUpdateDownloaded: (
-        callback: (data: { version: string; changelog: string[] }) => void
-      ) => void
+      onUpdateAvailable: (callback: (data: { version: string; changelog: string }) => void) => void
+      onAutoCheckUpdateChanged: (callback: (enabled: boolean) => void) => () => void
+      onUpdateDownloaded: (callback: (data: { version: string; changelog: string }) => void) => void
       onUpdateDownloadStart: (callback: (data: { version: string }) => void) => void
       onUpdateDownloadFailed: (callback: (data: { error: string }) => void) => void
-      getAppVersion: () => Promise<string>
-      getSystemVersions: () => Promise<NodeJS.ProcessVersions>
       getPlatform: () => string
-      isWindows11: () => Promise<boolean>
       // 上次匹配状态管理
       getLastMatchState: () => Promise<LastMatchState | null>
       restoreLastMatch: () => Promise<LastMatchState | null>
@@ -346,6 +360,7 @@ declare global {
         >
         add: (type: 'file' | 'folder') => Promise<{ success: boolean; error?: string }>
         delete: (id: string) => Promise<{ success: boolean; error?: string }>
+        deleteWhenNotExist: () => Promise<{ success: boolean; error?: string }>
         open: (path: string) => Promise<{ success: boolean; error?: string }>
         updateAlias: (id: string, alias: string) => Promise<{ success: boolean; error?: string }>
       }
@@ -366,7 +381,7 @@ declare global {
           commands?: any[]
           results?: any[]
           clipboardContent?: any
-          windowInfo?: { app?: string; title?: string }
+          windowInfo?: SuperPanelWindowInfo | null
         }) => void
       ) => void
       superPanelLaunch: (command: any) => Promise<{ success: boolean; error?: string }>
@@ -387,18 +402,25 @@ declare global {
       ) => void
       superPanelAddBlockedApp: () => Promise<{ success: boolean; app?: string; error?: string }>
       // 超级面板窗口匹配
-      superPanelSearchWindowCommands: (windowInfo: {
-        app?: string
-        title?: string
-      }) => Promise<void>
-      onSuperPanelWindowCommandsData: (callback: (data: { results: any[] }) => void) => void
+      superPanelGetFileLocationWindows: () => Promise<Array<FileLocationWindowInfo | string>>
+      superPanelIsFileLocationWindow: (
+        hwnd: number
+      ) => Promise<{ supported: boolean; isFileLocation: boolean }>
+      superPanelSetFileLocationAddressBar: (
+        target: number | FileLocationWindowInfo,
+        address: string
+      ) => Promise<boolean>
+      superPanelSearchWindowCommands: (windowInfo: SuperPanelWindowInfo) => Promise<void>
+      onSuperPanelWindowCommandsData: (
+        callback: (data: { requestId?: number; results: any[] }) => void
+      ) => void
       onSuperPanelTranslation: (
         callback: (data: { text: string; sourceText?: string }) => void
       ) => void
       onSuperPanelSearchWindowCommands: (
-        callback: (windowInfo: { app?: string; title?: string }) => void
+        callback: (data: { requestId: number; windowInfo: SuperPanelWindowInfo }) => void
       ) => void
-      sendSuperPanelWindowCommandsResult: (data: { results: any[] }) => void
+      sendSuperPanelWindowCommandsResult: (data: { requestId: number; results: any[] }) => void
       onFloatingBallFiles: (
         callback: (files: Array<{ path: string; name: string; isDirectory: boolean }>) => void
       ) => void

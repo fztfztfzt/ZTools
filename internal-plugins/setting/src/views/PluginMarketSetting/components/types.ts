@@ -8,7 +8,8 @@ export interface Plugin {
   iconColor?: string
   logo?: string
   version: string
-  downloadUrl: string
+  downloadUrl?: string
+  downloadCount?: number
   installed: boolean
   path?: string
   localVersion?: string
@@ -27,4 +28,15 @@ export interface CategoryLayoutSection {
   title?: string
   count?: number
   plugins?: string[]
+}
+
+export type PluginDownloadStatus = 'downloading' | 'installing' | 'success' | 'error' | 'cancelled'
+
+export interface PluginDownloadState {
+  taskId?: string
+  status: PluginDownloadStatus
+  progress: number | null
+  receivedBytes?: number
+  totalBytes?: number
+  error?: string
 }

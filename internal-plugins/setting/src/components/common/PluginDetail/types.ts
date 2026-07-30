@@ -4,6 +4,7 @@ export interface PluginFeature {
   explain?: string
   icon?: string
   cmds?: any[]
+  mainPush?: boolean
 }
 
 export interface PluginItem {
@@ -18,6 +19,7 @@ export interface PluginItem {
   localVersion?: string
   path?: string
   size?: number
+  downloadCount?: number
   author?: string
   homepage?: string
 }
@@ -32,4 +34,17 @@ export type TabId = 'detail' | 'commands' | 'data' | 'comments'
 export interface TabItem {
   id: TabId
   label: string
+}
+
+export interface PluginDownloadState {
+  taskId?: string
+  status: 'downloading' | 'installing' | 'success' | 'error' | 'cancelled'
+  progress: number | null
+  receivedBytes?: number
+  totalBytes?: number
+  error?: string
+}
+
+export interface PluginUninstallOptions {
+  deleteData: boolean
 }

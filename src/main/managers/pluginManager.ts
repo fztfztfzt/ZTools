@@ -7,10 +7,18 @@ import hideWindowHtml from '../../../resources/hideWindow.html?asset'
 import mainPreload from '../../../resources/preload.js?asset'
 import api from '../api'
 import { WINDOW_INITIAL_HEIGHT, WINDOW_DEFAULT_HEIGHT, WINDOW_WIDTH } from '../common/constants'
-import detachedWindowManager, { DETACHED_TITLEBAR_HEIGHT } from '../core/detachedWindowManager'
+import detachedWindowManager, {
+  DETACHED_TITLEBAR_HEIGHT,
+  type DetachedPluginUpgradeSnapshot
+} from '../core/detachedWindowManager'
 import { GLOBAL_SCROLLBAR_CSS } from '../core/globalStyles'
-import { canPluginUseInternalApi, isBundledInternalPlugin } from '../core/internalPlugins'
-import { getInternalPluginUrl, getInternalPluginServerPort } from '../core/internalPluginServer'
+import { buildPluginThemeCSS, getCurrentPluginThemeState } from '../core/pluginTheme'
+import {
+  CUSTOM_INTERNAL_API_PLUGIN_NAMES_KEY,
+  canPluginUseInternalApi,
+  isBundledInternalPlugin,
+  normalizeCustomInternalApiPluginNames
+} from '../core/internalPlugins'
 import pluginWindowManager from '../core/pluginWindowManager'
 import { registerIconProtocolForSession } from '../core/iconProtocol'
 import lmdbInstance from '../core/lmdb/lmdbInstance'
@@ -31,23 +39,42 @@ import {
 
 console.log('[Plugin] mainPreload', mainPreload)
 
+const PLUGIN_OUT_GRACE_MS = 200
+
 /**
  * 为插件视图注册外部链接拦截器
- * 拦截 http/https 链接跳转，使用系统默认浏览器打开
+ * 同源 http/https 导航保留在插件内部，跨源链接使用系统默认浏览器打开，避免开发中插件热更新导致错误地在浏览器打开
  */
 export function registerExternalLinkInterceptor(webContents: WebContents): void {
+  const isHttpUrl = (url: string): boolean =>
+    url.startsWith('http://') || url.startsWith('https://')
+
+  const isSameHttpOrigin = (currentUrl: string, targetUrl: string): boolean => {
+    if (!isHttpUrl(currentUrl) || !isHttpUrl(targetUrl)) return false
+
+    try {
+      return new URL(currentUrl).origin === new URL(targetUrl).origin
+    } catch {
+      return false
+    }
+  }
+
   // 拦截插件内部的页面跳转（如 <a href="..."> 点击）
   webContents.on('will-navigate', (event, url) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    const currentUrl = webContents.getURL()
+    if (isHttpUrl(url) && !isSameHttpOrigin(currentUrl, url)) {
       event.preventDefault()
-      console.log('[Plugin] 拦截页面跳转，使用默认浏览器打开:', url)
+      console.log('[Plugin] 拦截跨源页面跳转，使用默认浏览器打开:', {
+        from: currentUrl,
+        to: url
+      })
       shell.openExternal(url)
     }
   })
 
-  // 拦截 target="_blank" 或 window.open 打开的链接
+  // 拦截 target="_blank" 或 window.open 打开的链接，统一交给系统默认浏览器
   webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
+    if (isHttpUrl(url)) {
       console.log('[Plugin] 拦截新窗口打开，使用默认浏览器打开:', url)
       shell.openExternal(url)
     }
@@ -59,6 +86,7 @@ interface PluginViewInfo {
   path: string
   name: string
   view: WebContentsView
+  cmdName?: string
   height?: number
   subInputPlaceholder?: string
   subInputValue?: string // 搜索框的值
@@ -72,6 +100,18 @@ interface PluginViewInfo {
 interface PluginLastEnterState {
   featureCode: string
   cmdType: string
+}
+
+export interface PluginUpgradeRelaunchContext {
+  surface: 'main' | 'detached'
+  pluginName: string
+  pluginPath: string
+  featureCode: string
+  cmdName?: string
+  cmdType: string
+  param: any
+  height: number
+  detachedSnapshot?: DetachedPluginUpgradeSnapshot
 }
 
 export class PluginManager {
@@ -151,8 +191,11 @@ export class PluginManager {
   }
 
   /**
-   * 解析插件入口 URL
-   * @returns pluginUrl（字符串）以及是否无界面插件
+   * 根据插件类型和运行环境解析插件视图入口 URL。
+   * @param pluginPath 插件文件所在目录
+   * @param pluginConfig 插件配置
+   * @param isDevelopment 是否以开发模式运行插件
+   * @returns 插件入口 URL 及无界面插件标记
    */
   private resolvePluginUrl(
     pluginPath: string,
@@ -172,12 +215,6 @@ export class PluginManager {
     if (pluginConfig.main.startsWith('http')) {
       console.log('[Plugin] 网络插件:', pluginConfig.main)
       return { pluginUrl: pluginConfig.main, isConfigHeadless }
-    }
-    // 生产环境内置插件：使用本地 HTTP server 加载（避免 file:// 下的 CSP 限制）
-    if (isBundledInternalPlugin(pluginConfig.name) && getInternalPluginServerPort() > 0) {
-      const httpUrl = getInternalPluginUrl(pluginConfig.name, pluginConfig.main)
-      console.log('[Plugin] 内置插件使用 HTTP server:', httpUrl)
-      return { pluginUrl: httpUrl, isConfigHeadless }
     }
     return {
       pluginUrl: pathToFileURL(path.join(pluginPath, pluginConfig.main)).href,
@@ -518,6 +555,7 @@ export class PluginManager {
     // === 所有 async 操作完成，提交状态 ===
     this.pluginView = view
     this.currentPluginPath = pluginPath
+    cached.cmdName = cmdName || ''
 
     console.log('[Plugin] 插件视图获取焦点')
     view.webContents.focus()
@@ -616,6 +654,7 @@ export class PluginManager {
         path: pluginPath,
         name: effectiveName,
         view: this.pluginView,
+        cmdName: cmdName || '',
         subInputPlaceholder: '搜索',
         subInputVisible: false,
         logo: logoUrl,
@@ -653,7 +692,9 @@ export class PluginManager {
           this.assemblyCoordinator.markSessionStatus(assembly, 'domReady')
         }
 
-        view.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        // 页面完成 DOM 初始化后注入宿主统一样式和当前主题色。
+        void view.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        void view.webContents.insertCSS(buildPluginThemeCSS(getCurrentPluginThemeState()))
         await this.processPluginMode(pluginPath, featureCode, view, assembly)
         this.sendPluginLoadedEvent(effectiveName, pluginPath)
         // 修复 Windows 首次进入插件时的白屏：新建视图同样需要触发重绘
@@ -822,7 +863,7 @@ export class PluginManager {
   // 检查并终止插件
   private checkAndKillPlugin(pluginName: string, pluginPath: string): void {
     try {
-      const data = api.dbGet('outKillPlugin')
+      const data = api.dbGet('out-kill-plugin')
       if (Array.isArray(data) && data.includes(pluginName)) {
         console.log(`插件 ${pluginName} 配置为退出后立即结束，销毁 view`)
         this.killPlugin(pluginPath)
@@ -830,6 +871,21 @@ export class PluginManager {
     } catch (error) {
       console.log('[Plugin] 读取 outKillPlugin 配置失败:', error)
     }
+  }
+
+  /**
+   * 主窗口渲染进程刷新时，仅将当前插件视图从 contentView 移除（不发送生命周期事件、不销毁）。
+   * 避免渲染进程状态重置后与插件视图产生叠层问题。
+   */
+  public detachPluginViewOnRefresh(): void {
+    if (!this.pluginView || !this.mainWindow) return
+    const pluginView = this.pluginView
+    console.log('[Plugin] 检测到主渲染进程刷新，移除当前插件视图以防叠层:', this.currentPluginPath)
+    this.mainWindow.contentView.removeChildView(pluginView)
+    this.pluginView = null
+    this.currentPluginPath = null
+    this.assemblyCoordinator.abortCurrentSession('renderer-refresh-abort-assembly')
+    this.assemblyCoordinator.clearCurrentSession()
   }
 
   // 获取当前加载的插件路径
@@ -840,6 +896,123 @@ export class PluginManager {
   // 获取当前加载的插件视图
   public getCurrentPluginView(): WebContentsView | null {
     return this.pluginView
+  }
+
+  /**
+   * 保存发起升级的插件重启上下文，并把对应插件区域收起到 0 高度。
+   * @param pluginName 需要升级的插件名称
+   * @param pluginPath 当前插件物理路径
+   * @param webContents 发起升级请求的渲染进程
+   * @returns 可用于升级后重新打开插件的上下文；调用来源不匹配时返回 null
+   */
+  public collapseCurrentPluginForUpgrade(
+    pluginName: string,
+    pluginPath: string,
+    webContents?: WebContents
+  ): PluginUpgradeRelaunchContext | null {
+    // 独立标题栏发起升级时，保存其窗口尺寸并只收起对应的插件内容区。
+    const detachedSnapshot = webContents
+      ? detachedWindowManager.collapsePluginForUpgrade(pluginName, pluginPath, webContents)
+      : null
+    if (detachedSnapshot) {
+      const lastEnterState = this.pluginLastEnterState.get(pluginPath)
+      return {
+        surface: 'detached',
+        pluginName,
+        pluginPath,
+        featureCode: lastEnterState?.featureCode || '',
+        cmdType: lastEnterState?.cmdType || api.getLaunchParam()?.type || 'text',
+        param: api.getLaunchParam() || {},
+        height: detachedSnapshot.viewHeight,
+        detachedSnapshot
+      }
+    }
+
+    if (
+      !this.pluginView ||
+      this.currentPluginPath !== pluginPath ||
+      this.pluginViews.find((plugin) => plugin.path === pluginPath)?.name !== pluginName
+    ) {
+      return null
+    }
+
+    // 在安装器销毁旧视图前保存原指令和高度，避免升级完成后丢失进入状态。
+    const cached = this.pluginViews.find((plugin) => plugin.path === pluginPath)
+    const lastEnterState = this.pluginLastEnterState.get(pluginPath)
+    const currentBounds = this.pluginView.getBounds()
+    const height =
+      currentBounds.height > 0
+        ? currentBounds.height
+        : cached?.height && cached.height > 0
+          ? cached.height
+          : this.pluginDefaultHeight
+    const context: PluginUpgradeRelaunchContext = {
+      surface: 'main',
+      pluginName,
+      pluginPath,
+      featureCode: lastEnterState?.featureCode || '',
+      cmdName: cached?.cmdName,
+      cmdType: lastEnterState?.cmdType || api.getLaunchParam()?.type || 'text',
+      param: api.getLaunchParam() || {},
+      height
+    }
+
+    // 保留主搜索栏和升级进度，同时彻底隐藏即将被替换的插件内容。
+    this.setExpendHeight(0, false)
+    return context
+  }
+
+  /**
+   * 升级结束后恢复仍存活的旧视图，或按保存的进入状态重新启动插件。
+   * @param context 升级开始前保存的插件进入上下文
+   * @param pluginPath 安装完成后应打开的插件物理路径
+   * @param installSucceeded 市场安装是否成功完成
+   * @returns 恢复或重新启动结果
+   */
+  public async reopenPluginAfterUpgrade(
+    context: PluginUpgradeRelaunchContext,
+    pluginPath: string,
+    installSucceeded: boolean
+  ): Promise<{ success: boolean; error?: string }> {
+    if (context.surface === 'detached' && context.detachedSnapshot) {
+      // 安装器通过延迟关闭发布 PluginOut，等待旧独立窗口完成清理后再决定恢复或重建。
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, PLUGIN_OUT_GRACE_MS + 20)
+      })
+
+      // 下载或安装失败且旧窗口仍存活时，原地恢复以保留窗口位置和焦点。
+      if (
+        !installSucceeded &&
+        detachedWindowManager.restorePluginAfterFailedUpgrade(context.detachedSnapshot)
+      ) {
+        return { success: true }
+      }
+
+      // 发布成功或旧窗口已退出时，始终重新创建独立窗口并复用升级前的进入参数。
+      return await this.createPluginInDetachedWindow(
+        pluginPath,
+        context.featureCode,
+        context.param as EnterPayload
+      )
+    }
+
+    if (this.pluginView && this.currentPluginPath === pluginPath) {
+      // 下载或安装失败但旧视图仍存活时，直接恢复原高度和焦点。
+      this.setExpendHeight(context.height, false)
+      this.pluginView.webContents.focus()
+      this.forceRepaintView(this.pluginView)
+      return { success: true }
+    }
+
+    // 旧视图已被安装器销毁时，从当前注册路径创建新版本视图。
+    return await api.launchPlugin({
+      path: pluginPath,
+      type: 'plugin',
+      featureCode: context.featureCode || undefined,
+      param: context.param,
+      name: context.cmdName,
+      cmdType: context.cmdType
+    })
   }
 
   /**
@@ -946,7 +1119,9 @@ export class PluginManager {
 
       view.webContents.once('dom-ready', () => {
         this.assemblyCoordinator.markDomReady(view.webContents.id)
-        view.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        // 后台页面也需要先具备主题色，避免首次切到前台时出现颜色闪烁。
+        void view.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        void view.webContents.insertCSS(buildPluginThemeCSS(getCurrentPluginThemeState()))
         console.log('[Plugin] 后台预加载插件完成:', {
           pluginName: effectiveName,
           pluginPath,
@@ -1005,10 +1180,8 @@ export class PluginManager {
         // 插件在主窗口中运行
         const { view } = this.pluginViews[index]
 
-        // 发送插件退出事件（isKill=true 表示进程结束）
-        if (!view.webContents.isDestroyed()) {
-          void this.assemblyCoordinator.dispatchLifecycleEvent(view, 'PluginOut', true)
-        }
+        // 发送插件退出事件（isKill=true 表示进程结束），并给 renderer 一个短暂处理窗口。
+        this.dispatchPluginOutBeforeClose(view, true)
 
         // 如果是当前显示的插件，先隐藏
         if (this.currentPluginPath === pluginPath && this.mainWindow) {
@@ -1017,12 +1190,6 @@ export class PluginManager {
           this.currentPluginPath = null
           this.assemblyCoordinator.clearCurrentSession()
         }
-
-        // 销毁 webContents
-        if (!view.webContents.isDestroyed()) {
-          view.webContents.close()
-        }
-        this.assemblyCoordinator.clearDomReady(view.webContents.id)
 
         // 关闭该插件创建的所有窗口
         pluginWindowManager.closeByPlugin(pluginPath)
@@ -1043,10 +1210,16 @@ export class PluginManager {
       const detachedWindows = detachedWindowManager.getAllWindows()
       const isDetached = detachedWindows.some((w) => w.pluginPath === pluginPath)
       if (isDetached) {
+        const detachedView = detachedWindowManager.getViewByPlugin(pluginPath)
+        if (detachedView && !detachedView.webContents.isDestroyed()) {
+          void this.assemblyCoordinator.dispatchLifecycleEvent(detachedView, 'PluginOut', true)
+        }
         // 关闭该插件创建的所有独立窗口
         pluginWindowManager.closeByPlugin(pluginPath)
         // 关闭分离窗口（内部会销毁 webContents）
-        detachedWindowManager.closeByPlugin(pluginPath)
+        setTimeout(() => {
+          detachedWindowManager.closeByPlugin(pluginPath)
+        }, PLUGIN_OUT_GRACE_MS)
         this.pluginLastEnterState.delete(pluginPath)
         console.log('[Plugin] 分离窗口插件已终止:', pluginPath)
         return true
@@ -1083,13 +1256,7 @@ export class PluginManager {
     for (const { view, path } of this.pluginViews) {
       try {
         // 发送插件退出事件（isKill=true 表示进程结束）
-        if (!view.webContents.isDestroyed()) {
-          void this.assemblyCoordinator.dispatchLifecycleEvent(view, 'PluginOut', true)
-        }
-        if (!view.webContents.isDestroyed()) {
-          view.webContents.close()
-        }
-        this.assemblyCoordinator.clearDomReady(view.webContents.id)
+        this.dispatchPluginOutBeforeClose(view, true)
         // 关闭该插件创建的所有窗口
         pluginWindowManager.closeByPlugin(path)
         console.log('[Plugin] 插件已终止:', path)
@@ -1109,9 +1276,30 @@ export class PluginManager {
     this.pluginLastEnterState.clear()
 
     // 关闭所有分离窗口中的插件
-    detachedWindowManager.closeAll()
+    for (const detachedWindow of detachedWindowManager.getAllWindows()) {
+      if (!detachedWindow.view.webContents.isDestroyed()) {
+        void this.assemblyCoordinator.dispatchLifecycleEvent(detachedWindow.view, 'PluginOut', true)
+      }
+    }
+    setTimeout(() => {
+      detachedWindowManager.closeAll()
+    }, PLUGIN_OUT_GRACE_MS)
 
     console.log('[Plugin] killAllPlugins 完成')
+  }
+
+  private dispatchPluginOutBeforeClose(view: WebContentsView, isKill: boolean): void {
+    const webContents = view.webContents
+    if (webContents.isDestroyed()) return
+
+    const webContentsId = webContents.id
+    void this.assemblyCoordinator.dispatchLifecycleEvent(view, 'PluginOut', isKill)
+    setTimeout(() => {
+      if (!webContents.isDestroyed()) {
+        webContents.close()
+      }
+      this.assemblyCoordinator.clearDomReady(webContentsId)
+    }, PLUGIN_OUT_GRACE_MS)
   }
 
   /**
@@ -1644,7 +1832,7 @@ export class PluginManager {
    */
   private getStoredDetachedSize(pluginName: string): { width: number; height: number } | null {
     try {
-      const sizes = api.dbGet('detachedWindowSizes')
+      const sizes = api.dbGet('detached-window-sizes')
       const sizeKey = getDetachedWindowSizeKey(pluginName)
       if (sizes && typeof sizes === 'object' && !Array.isArray(sizes) && sizes[sizeKey]) {
         const rawSize = sizes[sizeKey]
@@ -1670,11 +1858,13 @@ export class PluginManager {
    * 直接在独立窗口中创建插件（用于自动分离模式）
    * @param pluginPath 插件路径
    * @param featureCode 功能代码
+   * @param enterParam 插件进入参数；省略时读取当前全局启动参数
    * @returns 创建结果
    */
   public async createPluginInDetachedWindow(
     pluginPath: string,
-    featureCode: string
+    featureCode: string,
+    enterParam?: EnterPayload
   ): Promise<{ success: boolean; error?: string }> {
     try {
       console.log('[Plugin] 直接在独立窗口中创建插件:', { pluginPath, featureCode })
@@ -1742,9 +1932,12 @@ export class PluginManager {
       pluginView.webContents.loadURL(pluginUrl)
 
       pluginView.webContents.on('did-finish-load', () => {
-        pluginView.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        // 独立插件窗口加载完成后注入与主视图一致的主题色变量。
+        void pluginView.webContents.insertCSS(GLOBAL_SCROLLBAR_CSS)
+        void pluginView.webContents.insertCSS(buildPluginThemeCSS(getCurrentPluginThemeState()))
+        // 升级重开时优先使用快照，避免其他启动动作覆盖插件原进入参数。
         const enterPayload = this.assemblyCoordinator.buildEnterPayload(
-          api.getLaunchParam() as EnterPayload
+          enterParam ?? (api.getLaunchParam() as EnterPayload)
         )
         void this.assemblyCoordinator.dispatchLifecycleEvent(
           pluginView,
@@ -1868,6 +2061,11 @@ export class PluginManager {
     }
   }
 
+  private getCustomInternalApiPluginNames(): string[] {
+    const settings = databaseAPI.dbGet('settings-general') || {}
+    return normalizeCustomInternalApiPluginNames(settings[CUSTOM_INTERNAL_API_PLUGIN_NAMES_KEY])
+  }
+
   /**
    * 根据 WebContents 获取插件信息
    * @param webContents WebContents 实例
@@ -1880,13 +2078,18 @@ export class PluginManager {
     isBundledInternal: boolean
     logo?: string
   } | null {
+    const customInternalApiPluginNames = this.getCustomInternalApiPluginNames()
+
     // 1. 先检查主窗口中的插件视图
     for (const pluginViewInfo of this.pluginViews) {
       if (pluginViewInfo.view.webContents === webContents) {
         return {
           name: pluginViewInfo.name,
           path: pluginViewInfo.path,
-          canUseInternalApi: canPluginUseInternalApi(pluginViewInfo.name),
+          canUseInternalApi: canPluginUseInternalApi(
+            pluginViewInfo.name,
+            customInternalApiPluginNames
+          ),
           isBundledInternal: isBundledInternalPlugin(pluginViewInfo.name),
           logo: pluginViewInfo.logo
         }
@@ -1900,7 +2103,10 @@ export class PluginManager {
         return {
           name: windowInfo.pluginName,
           path: windowInfo.pluginPath,
-          canUseInternalApi: canPluginUseInternalApi(windowInfo.pluginName),
+          canUseInternalApi: canPluginUseInternalApi(
+            windowInfo.pluginName,
+            customInternalApiPluginNames
+          ),
           isBundledInternal: isBundledInternalPlugin(windowInfo.pluginName)
         }
       }

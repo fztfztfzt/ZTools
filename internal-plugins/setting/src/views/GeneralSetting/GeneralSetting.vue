@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import {
   DEFAULT_AVATAR,
   DEFAULT_PLACEHOLDER,
@@ -8,12 +9,14 @@ import {
   type AutoPasteOption,
   type MouseButtonType,
   type PrimaryColor,
-  type ThemeType
+  type TerminalType,
+  type ThemeType,
+  type WindowPositionStrategy
 } from '@/constants'
 import { Dropdown, HotkeyInput, Slider, useToast } from '@/components'
 import { applyCustomColor, applyPrimaryColor } from '@/utils'
 
-const { error, info } = useToast()
+const { success, error, info, confirm } = useToast()
 
 // Dropdown 选项数据
 const themeOptions = [
@@ -54,6 +57,13 @@ const autoBackToSearchOptions = [
   { label: '5分钟', value: '5m' },
   { label: '10分钟', value: '10m' },
   { label: '从不', value: 'never' }
+]
+
+const windowPositionStrategyOptions = [
+  { label: '记住上次位置', value: 'remember' },
+  { label: '鼠标屏居中', value: 'cursor' },
+  { label: '主屏居中', value: 'primary' },
+  { label: '上次活动屏居中', value: 'lastActive' }
 ]
 
 const recentRowsOptions = [
@@ -100,6 +110,38 @@ const superPanelMouseButtonOptions = [
 // 当前平台（与 window.ztools.getPlatform 返回类型保持一致）
 const platform = ref<'darwin' | 'win32' | 'linux'>('darwin')
 
+// 终端打开设置
+const terminal = ref<TerminalType>('default')
+const terminalCustomCommand = ref('')
+
+// 终端预设选项（按平台；仅 UI 标签，启动逻辑在主进程 terminalLauncher）
+const terminalOptions = computed(() => {
+  if (platform.value === 'win32') {
+    return [
+      { label: '系统默认', value: 'default' },
+      { label: 'Windows Terminal', value: 'wt' },
+      { label: 'PowerShell', value: 'powershell' },
+      { label: 'CMD', value: 'cmd' },
+      { label: '自定义', value: 'custom' }
+    ]
+  }
+  if (platform.value === 'linux') {
+    return [
+      { label: '系统默认', value: 'default' },
+      { label: 'GNOME Terminal', value: 'gnome-terminal' },
+      { label: 'Konsole', value: 'konsole' },
+      { label: 'XTerm', value: 'xterm' },
+      { label: '自定义', value: 'custom' }
+    ]
+  }
+  return [
+    { label: '系统默认 (Terminal)', value: 'default' },
+    { label: 'Ghostty', value: 'ghostty' },
+    { label: 'iTerm2', value: 'iterm2' },
+    { label: '自定义', value: 'custom' }
+  ]
+})
+
 // 默认快捷键（根据平台区分文案）
 const defaultHotkey = computed(() => {
   return platform.value === 'win32' ? 'Alt+Z' : 'Option+Z'
@@ -120,15 +162,17 @@ const hotkeyPresets = computed(() => {
 })
 
 const showHotkeyQuickActions = ref(false)
+const settingsLoaded = ref(false)
 
 // 本地状态（替代 windowStore）
 const theme = ref<ThemeType>('system')
-const primaryColor = ref<PrimaryColor>('blue')
+const primaryColor = ref<PrimaryColor>('green')
 const placeholder = ref(DEFAULT_PLACEHOLDER)
 const avatar = ref(DEFAULT_AVATAR)
 const autoPaste = ref<AutoPasteOption>('3s')
 const autoClear = ref<AutoClearOption>('immediately')
 const autoBackToSearch = ref<AutoBackToSearchOption>('never')
+const windowPositionStrategy = ref<WindowPositionStrategy>('remember')
 const showRecentInSearch = ref(true)
 const showMatchRecommendation = ref(true)
 const localAppSearch = ref(true)
@@ -153,16 +197,21 @@ const superPanelMouseButton = ref<MouseButtonType>('middle')
 const superPanelLongPressMs = ref(500)
 const superPanelBlockedApps = ref<Array<{ app: string; bundleId?: string; label?: string }>>([])
 
+const router = useRouter()
+
+// 跳转到提供商页面的翻译 tab（翻译能力已迁移）
+function goToTranslationProviders(): void {
+  router.push({ name: 'Providers', query: { tab: 'translation' } })
+}
+
 // 唤醒黑名单
 const wakeupBlacklist = ref<Array<{ app: string; bundleId?: string; label?: string }>>([])
 
-// 超级面板翻译设置
+// 全屏模式下忽略热键
+const ignoreHotkeysOnFullscreen = ref(false)
+
+// 超级面板翻译设置（开关已迁移到「提供商 → 翻译」，这里仅保留字段以兼容历史持久化数据）
 const superPanelTranslateEnabled = ref(false)
-const translationStatus = ref<'idle' | 'downloading' | 'initializing' | 'ready' | 'error'>('idle')
-
-// 资源管理器右键菜单
-const shellContextMenuEnabled = ref(false)
-
 // 超级面板触发模式（计算属性）
 const superPanelTriggerMode = computed({
   get: () => {
@@ -181,6 +230,20 @@ const superPanelTriggerMode = computed({
     // 这里的 setter 主要用于 v-model 绑定，实际更新逻辑在 handleSuperPanelTriggerModeChange 中
   }
 })
+
+function normalizePluginNameList(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return []
+  }
+
+  return Array.from(
+    new Set(
+      value
+        .map((name) => (typeof name === 'string' ? name.trim() : ''))
+        .filter((name) => name.length > 0)
+    )
+  )
+}
 
 // 实际快捷键字符串
 const hotkey = ref('')
@@ -207,13 +270,13 @@ const devToolsMode = ref<'right' | 'bottom' | 'undocked' | 'detach'>('detach')
 // 关闭 GPU 加速（兜底方案，修改后需重启生效）
 const disableGpuAcceleration = ref(false)
 
+// 用户自定义内部 API 授权插件名
+const customInternalApiPluginNameInput = ref('')
+const customInternalApiPluginNames = ref<string[]>([])
+
 // 代理设置
 const proxyEnabled = ref(false)
 const proxyUrl = ref('')
-
-// 插件市场配置
-const pluginMarketCustom = ref(false)
-const pluginMarketUrl = ref('')
 
 // 窗口材质设置
 const windowMaterial = ref<'mica' | 'acrylic' | 'none'>('none')
@@ -230,9 +293,9 @@ const autoCheckUpdate = ref(true)
 
 // 主题色选项
 const themeColors = [
+  { label: '翡翠绿', value: 'green', hex: '#059669' },
   { label: '天空蓝', value: 'blue', hex: '#0284c7' },
   { label: '罗兰紫', value: 'purple', hex: '#7c3aed' },
-  { label: '翡翠绿', value: 'green', hex: '#059669' },
   { label: '活力橙', value: 'orange', hex: '#ea580c' },
   { label: '宝石红', value: 'red', hex: '#dc2626' }
 ]
@@ -486,6 +549,17 @@ async function handleAutoBackToSearchChange(): Promise<void> {
   }
 }
 
+// 处理窗口呼出位置策略变化
+async function handleWindowPositionStrategyChange(): Promise<void> {
+  try {
+    await saveSettings()
+    await window.ztools.internal.updateWindowPositionStrategy(windowPositionStrategy.value)
+    console.log('窗口呼出位置策略已更新:', windowPositionStrategy.value)
+  } catch (error) {
+    console.error('保存窗口呼出位置策略失败:', error)
+  }
+}
+
 // 处理主题变化
 async function handleThemeChange(): Promise<void> {
   try {
@@ -669,40 +743,6 @@ async function handleSuperPanelEnabledChange(): Promise<void> {
   }
 }
 
-// 处理超级面板翻译开关变化
-async function handleSuperPanelTranslateChange(): Promise<void> {
-  try {
-    await saveSettings()
-    await window.ztools.internal.updateSuperPanelTranslate(superPanelTranslateEnabled.value)
-    if (superPanelTranslateEnabled.value) {
-      translationStatus.value = 'downloading'
-      // 轮询翻译状态
-      pollTranslationStatus()
-    } else {
-      translationStatus.value = 'idle'
-    }
-    console.log('超级面板翻译开关已更新:', superPanelTranslateEnabled.value)
-  } catch (err) {
-    console.error('更新超级面板翻译开关失败:', err)
-  }
-}
-
-// 轮询翻译引擎状态
-function pollTranslationStatus(): void {
-  const poll = async (): Promise<void> => {
-    try {
-      const result = await window.ztools.internal.getTranslationStatus()
-      translationStatus.value = result.status
-      if (result.status === 'downloading' || result.status === 'initializing') {
-        setTimeout(poll, 1000)
-      }
-    } catch {
-      // ignore
-    }
-  }
-  poll()
-}
-
 // 处理超级面板触发模式变化
 async function handleSuperPanelTriggerModeChange(mode: string | number): Promise<void> {
   try {
@@ -758,34 +798,6 @@ async function handleSuperPanelLongPressMsChange(): Promise<void> {
     console.log('超级面板长按响应时间已更新:', superPanelLongPressMs.value)
   } catch (err) {
     console.error('更新超级面板长按响应时间失败:', err)
-  }
-}
-
-// 处理资源管理器右键菜单开关变化
-async function handleShellContextMenuChange(): Promise<void> {
-  try {
-    if (shellContextMenuEnabled.value) {
-      const result = await window.ztools.internal.registerShellContextMenu()
-      if (!result.success) {
-        shellContextMenuEnabled.value = false
-        error(result.error || '注册失败')
-      }
-    } else {
-      await window.ztools.internal.unregisterShellContextMenu()
-    }
-  } catch (err) {
-    console.error('更新资源管理器右键菜单失败:', err)
-    shellContextMenuEnabled.value = !shellContextMenuEnabled.value
-  }
-}
-
-// 加载资源管理器右键菜单状态
-async function loadShellContextMenuStatus(): Promise<void> {
-  try {
-    const result = await window.ztools.internal.getShellContextMenuStatus()
-    shellContextMenuEnabled.value = result.enabled
-  } catch {
-    // ignore
   }
 }
 
@@ -893,6 +905,16 @@ async function handleRemoveWakeupBlacklistApp(index: number): Promise<void> {
     )
   } catch (err) {
     console.error('移除唤醒黑名单失败:', err)
+  }
+}
+
+// 全屏模式下忽略热键
+async function handleIgnoreHotkeysOnFullscreenChange(): Promise<void> {
+  try {
+    await saveSettings()
+    await window.ztools.internal.setIgnoreHotkeysOnFullscreen(ignoreHotkeysOnFullscreen.value)
+  } catch (err) {
+    console.error('更新全屏忽略热键设置失败:', err)
   }
 }
 
@@ -1105,31 +1127,43 @@ async function handleProxyUrlChange(): Promise<void> {
   }
 }
 
-// 处理插件市场开关变化
-async function handlePluginMarketCustomChange(): Promise<void> {
-  try {
-    await saveSettings()
-    console.log('插件市场自定义开关已更新:', pluginMarketCustom.value)
-    info(pluginMarketCustom.value ? '自定义插件市场已启用' : '已恢复默认插件市场')
-  } catch (err) {
-    console.error('更新插件市场配置失败:', err)
-    pluginMarketCustom.value = !pluginMarketCustom.value
+async function handleAddCustomInternalApiPluginName(): Promise<void> {
+  const pluginName = customInternalApiPluginNameInput.value.trim()
+  if (!pluginName) {
+    error('请输入插件名称')
+    return
   }
+
+  if (customInternalApiPluginNames.value.includes(pluginName)) {
+    info('该插件已在授权列表中')
+    return
+  }
+
+  const confirmed = await confirm({
+    title: '授权内部 API 风险提示',
+    message: `即将允许插件 "${pluginName}" 调用内部 API。\n\n内部 API 可以读写 ZTools 设置、管理插件、注册快捷键、访问窗口信息并执行其他高权限操作。请仅授权你完全信任的插件；恶意插件可能造成隐私泄露、数据损坏或执行非预期操作。`,
+    type: 'danger',
+    confirmText: '已知风险，继续授权',
+    cancelText: '取消'
+  })
+  if (!confirmed) {
+    return
+  }
+
+  customInternalApiPluginNames.value = [...customInternalApiPluginNames.value, pluginName]
+  customInternalApiPluginNameInput.value = ''
+  await saveSettings()
+  success('内部 API 授权已添加')
 }
 
-// 处理插件市场地址变化
-async function handlePluginMarketUrlChange(): Promise<void> {
+async function handleRemoveCustomInternalApiPluginName(index: number): Promise<void> {
   try {
-    if (pluginMarketUrl.value && !pluginMarketUrl.value.startsWith('http')) {
-      error('市场地址必须以 http:// 或 https:// 开头')
-      return
-    }
+    customInternalApiPluginNames.value.splice(index, 1)
     await saveSettings()
-    console.log('插件市场地址已更新:', pluginMarketUrl.value)
-    info('插件市场地址已更新')
-  } catch (err: any) {
-    console.error('更新插件市场地址失败:', err)
-    error(`更新插件市场地址失败: ${err.message || '未知错误'}`)
+    success('内部 API 授权已删除')
+  } catch (err) {
+    console.error('删除内部 API 授权失败:', err)
+    error('删除内部 API 授权失败')
   }
 }
 
@@ -1176,13 +1210,14 @@ async function loadSettings(): Promise<void> {
       autoPaste.value = data.autoPaste ?? '3s'
       autoClear.value = data.autoClear ?? 'immediately'
       autoBackToSearch.value = data.autoBackToSearch ?? 'never'
+      windowPositionStrategy.value = data.windowPositionStrategy ?? 'remember'
       showRecentInSearch.value = data.showRecentInSearch ?? true
       showMatchRecommendation.value = data.showMatchRecommendation ?? true
       localAppSearch.value = data.localAppSearch ?? true
       recentRows.value = data.recentRows ?? 2
       pinnedRows.value = data.pinnedRows ?? 2
       theme.value = data.theme ?? 'system'
-      primaryColor.value = data.primaryColor ?? 'blue'
+      primaryColor.value = data.primaryColor ?? 'green'
       searchMode.value = data.searchMode ?? 'aggregate'
       autoCheckUpdate.value = data.autoCheckUpdate ?? true
       tabKeyFunction.value =
@@ -1200,10 +1235,8 @@ async function loadSettings(): Promise<void> {
       superPanelLongPressMs.value = data.superPanelLongPressMs ?? 500
       superPanelBlockedApps.value = data.superPanelBlockedApps ?? []
       wakeupBlacklist.value = data.wakeupBlacklist ?? []
+      ignoreHotkeysOnFullscreen.value = data.ignoreHotkeysOnFullscreen ?? false
       superPanelTranslateEnabled.value = data.superPanelTranslateEnabled ?? false
-      if (superPanelTranslateEnabled.value) {
-        pollTranslationStatus()
-      }
       // 窗口材质由主进程启动时保证一定有值，无需兜底
       windowMaterial.value = data.windowMaterial
       acrylicLightOpacity.value = data.acrylicLightOpacity ?? 78
@@ -1212,18 +1245,21 @@ async function loadSettings(): Promise<void> {
       devToolsMode.value = data.devToolsMode ?? 'detach'
       // GPU 加速控制
       disableGpuAcceleration.value = data.disableGpuAcceleration ?? false
+      customInternalApiPluginNames.value = normalizePluginNameList(
+        data.customInternalApiPluginNames
+      )
 
       // 代理配置
       proxyEnabled.value = data.proxyEnabled ?? false
       proxyUrl.value = data.proxyUrl ?? ''
 
-      // 插件市场配置
-      pluginMarketCustom.value = data.pluginMarketCustom ?? false
-      pluginMarketUrl.value = data.pluginMarketUrl ?? ''
-
       // 悬浮球配置
       floatingBallEnabled.value = data.floatingBallEnabled ?? false
       floatingBallLetter.value = data.floatingBallLetter || 'Z'
+
+      // 终端打开配置
+      terminal.value = data.terminal ?? 'default'
+      terminalCustomCommand.value = data.terminalCustomCommand ?? ''
 
       // 加载自定义颜色
       if (data.customColor) {
@@ -1266,6 +1302,7 @@ async function saveSettings(): Promise<void> {
       autoPaste: autoPaste.value,
       autoClear: autoClear.value,
       autoBackToSearch: autoBackToSearch.value,
+      windowPositionStrategy: windowPositionStrategy.value,
       showRecentInSearch: showRecentInSearch.value,
       showMatchRecommendation: showMatchRecommendation.value,
       localAppSearch: localAppSearch.value,
@@ -1283,6 +1320,7 @@ async function saveSettings(): Promise<void> {
       superPanelLongPressMs: superPanelLongPressMs.value,
       superPanelBlockedApps: superPanelBlockedApps.value.map((item) => ({ ...item })),
       wakeupBlacklist: wakeupBlacklist.value.map((item) => ({ ...item })),
+      ignoreHotkeysOnFullscreen: ignoreHotkeysOnFullscreen.value,
       superPanelTranslateEnabled: superPanelTranslateEnabled.value,
       theme: theme.value,
       primaryColor: primaryColor.value,
@@ -1293,24 +1331,33 @@ async function saveSettings(): Promise<void> {
       acrylicDarkOpacity: acrylicDarkOpacity.value,
       devToolsMode: devToolsMode.value,
       disableGpuAcceleration: disableGpuAcceleration.value,
+      customInternalApiPluginNames: [...customInternalApiPluginNames.value],
       proxyEnabled: proxyEnabled.value,
       proxyUrl: proxyUrl.value,
-      pluginMarketCustom: pluginMarketCustom.value,
-      pluginMarketUrl: pluginMarketUrl.value,
       autoCheckUpdate: autoCheckUpdate.value,
-      clipboardRetentionDays: clipboardRetentionDays.value
+      clipboardRetentionDays: clipboardRetentionDays.value,
+      terminal: terminal.value,
+      terminalCustomCommand: terminalCustomCommand.value
     })
   } catch (error) {
     console.error('保存设置失败:', error)
   }
 }
 
+async function initializeSettings(): Promise<void> {
+  try {
+    // 平台会影响快捷键默认值和平台专属选项，需在设置表单展示前确定。
+    await getPlatformInfo()
+    await loadSettings()
+  } finally {
+    settingsLoaded.value = true
+  }
+}
+
 // 初始化时加载设置
 onMounted(() => {
-  loadSettings()
-  getPlatformInfo()
-  loadShellContextMenuStatus()
   document.addEventListener('click', handleQuickActionsClickOutside)
+  void initializeSettings()
 })
 
 onUnmounted(() => {
@@ -1319,7 +1366,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="content-panel">
+  <div v-if="settingsLoaded" class="content-panel">
     <!-- ==================== 基础 ==================== -->
     <div class="setting-group">
       <h3 class="setting-group-title">基础</h3>
@@ -1419,6 +1466,24 @@ onUnmounted(() => {
               </button>
             </span>
           </div>
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-label">
+          <span>全屏模式下忽略热键</span>
+          <span class="setting-desc">当全屏应用激活时禁用快捷键（建议游戏时打开）</span>
+        </div>
+        <div class="setting-control">
+          <label class="toggle">
+            <input
+              v-model="ignoreHotkeysOnFullscreen"
+              type="checkbox"
+              aria-label="全屏模式下忽略热键"
+              @change="handleIgnoreHotkeysOnFullscreenChange"
+            />
+            <span class="toggle-slider"></span>
+          </label>
         </div>
       </div>
     </div>
@@ -1533,6 +1598,40 @@ onUnmounted(() => {
             :step="1"
             :formatter="(value) => `${value}%`"
             @change="handleAcrylicDarkOpacityChange"
+          />
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 终端打开 ==================== -->
+    <div class="setting-group">
+      <h3 class="setting-group-title">终端打开</h3>
+
+      <div class="setting-item">
+        <div class="setting-label">
+          <span>打开终端应用</span>
+          <span class="setting-desc">从 Finder 唤出「在终端打开」时使用的终端</span>
+        </div>
+        <div class="setting-control">
+          <Dropdown v-model="terminal" :options="terminalOptions" @change="saveSettings" />
+        </div>
+      </div>
+
+      <div v-if="terminal === 'custom'" class="setting-item">
+        <div class="setting-label">
+          <span>自定义命令</span>
+          <span class="setting-desc"
+            >用 {path} 代表目标目录，如 ghostty --working-directory={path}</span
+          >
+        </div>
+        <div class="setting-control">
+          <input
+            v-model="terminalCustomCommand"
+            type="text"
+            class="input"
+            placeholder="alacritty --working-directory={path}"
+            @blur="saveSettings"
+            @keyup.enter="saveSettings"
           />
         </div>
       </div>
@@ -1844,6 +1943,20 @@ onUnmounted(() => {
 
       <div class="setting-item">
         <div class="setting-label">
+          <span>窗口呼出位置</span>
+          <span class="setting-desc">每次呼出主窗口时的定位策略</span>
+        </div>
+        <div class="setting-control">
+          <Dropdown
+            v-model="windowPositionStrategy"
+            :options="windowPositionStrategyOptions"
+            @change="handleWindowPositionStrategyChange"
+          />
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-label">
           <span>插件默认高度</span>
           <span class="setting-desc">设置进入插件时的默认高度（像素）</span>
         </div>
@@ -1980,49 +2093,13 @@ onUnmounted(() => {
 
       <div v-if="superPanelEnabled" class="setting-item">
         <div class="setting-label">
-          <span>选中翻译</span>
-          <span class="setting-desc">
-            选中文字触发超级面板时，自动翻译为中文显示（使用 Bergamot 离线翻译引擎，首次启用需下载约
-            55MB 模型）
-          </span>
-          <span
-            v-if="superPanelTranslateEnabled && translationStatus === 'downloading'"
-            class="setting-desc"
-            style="color: var(--primary-color)"
+          <span>翻译</span>
+          <span class="setting-desc"
+            >翻译能力已迁移至「提供商 → 翻译」，点击前往管理翻译引擎与提供商</span
           >
-            正在下载翻译模型...
-          </span>
-          <span
-            v-else-if="superPanelTranslateEnabled && translationStatus === 'initializing'"
-            class="setting-desc"
-            style="color: var(--primary-color)"
-          >
-            正在初始化翻译引擎...
-          </span>
-          <span
-            v-else-if="superPanelTranslateEnabled && translationStatus === 'ready'"
-            class="setting-desc"
-            style="color: var(--success-color)"
-          >
-            翻译引擎就绪
-          </span>
-          <span
-            v-else-if="superPanelTranslateEnabled && translationStatus === 'error'"
-            class="setting-desc"
-            style="color: var(--danger-color)"
-          >
-            翻译引擎初始化失败
-          </span>
         </div>
         <div class="setting-control">
-          <label class="toggle">
-            <input
-              v-model="superPanelTranslateEnabled"
-              type="checkbox"
-              @change="handleSuperPanelTranslateChange"
-            />
-            <span class="toggle-slider"></span>
-          </label>
+          <button class="btn" @click="goToTranslationProviders">前往翻译</button>
         </div>
       </div>
 
@@ -2052,25 +2129,6 @@ onUnmounted(() => {
               </button>
             </span>
           </div>
-        </div>
-      </div>
-
-      <div v-if="superPanelEnabled && platform === 'win32'" class="setting-item">
-        <div class="setting-label">
-          <span>资源管理器右键菜单</span>
-          <span class="setting-desc"
-            >在 Windows 资源管理器右键菜单中添加「固定到超级面板」选项</span
-          >
-        </div>
-        <div class="setting-control">
-          <label class="toggle">
-            <input
-              v-model="shellContextMenuEnabled"
-              type="checkbox"
-              @change="handleShellContextMenuChange"
-            />
-            <span class="toggle-slider"></span>
-          </label>
         </div>
       </div>
     </div>
@@ -2191,40 +2249,6 @@ onUnmounted(() => {
           />
         </div>
       </div>
-
-      <div class="setting-item">
-        <div class="setting-label">
-          <span>自定义插件市场</span>
-          <span class="setting-desc">配置自定义插件市场地址</span>
-        </div>
-        <div class="setting-control">
-          <label class="toggle">
-            <input
-              v-model="pluginMarketCustom"
-              type="checkbox"
-              @change="handlePluginMarketCustomChange"
-            />
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-      </div>
-
-      <div v-if="pluginMarketCustom" class="setting-item">
-        <div class="setting-label">
-          <span>市场地址</span>
-          <span class="setting-desc">自定义插件市场的基础 URL</span>
-        </div>
-        <div class="setting-control">
-          <input
-            v-model="pluginMarketUrl"
-            type="text"
-            class="input"
-            placeholder="例如: https://market.example.com"
-            @blur="handlePluginMarketUrlChange"
-            @keyup.enter="handlePluginMarketUrlChange"
-          />
-        </div>
-      </div>
     </div>
 
     <!-- ==================== 开发者 ==================== -->
@@ -2243,6 +2267,48 @@ onUnmounted(() => {
             style="min-width: 200px"
             @change="handleDevToolsModeChange"
           />
+        </div>
+      </div>
+
+      <div class="setting-item internal-api-setting">
+        <div class="internal-api-content">
+          <div class="internal-api-header">
+            <div class="setting-label">
+              <span>内部 API 授权插件</span>
+              <span class="setting-desc">允许指定插件名称调用高权限内部 API</span>
+            </div>
+            <div class="setting-control internal-api-control">
+              <input
+                v-model="customInternalApiPluginNameInput"
+                type="text"
+                class="input internal-api-input"
+                placeholder="输入插件 name"
+                @keyup.enter="handleAddCustomInternalApiPluginName"
+              />
+              <button
+                class="btn btn-sm internal-api-add-btn"
+                @click="handleAddCustomInternalApiPluginName"
+              >
+                添加
+              </button>
+            </div>
+          </div>
+          <div v-if="customInternalApiPluginNames.length > 0" class="blocked-apps-tags">
+            <span
+              v-for="(pluginName, index) in customInternalApiPluginNames"
+              :key="pluginName"
+              class="blocked-app-tag"
+            >
+              {{ pluginName }}
+              <button
+                class="blocked-app-remove"
+                title="删除授权"
+                @click="handleRemoveCustomInternalApiPluginName(index)"
+              >
+                &times;
+              </button>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -2266,6 +2332,7 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+  <div v-else class="content-panel" aria-busy="true"></div>
 </template>
 
 <style scoped>
@@ -2569,9 +2636,34 @@ onUnmounted(() => {
   gap: 8px;
 }
 
+.internal-api-content {
+  width: 100%;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .blocked-apps-header {
   display: flex;
   justify-content: space-between;
+}
+
+.internal-api-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.internal-api-input {
+  min-width: 180px;
+  width: 220px;
+}
+
+.internal-api-add-btn {
+  min-width: 56px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .blocked-apps-tags {

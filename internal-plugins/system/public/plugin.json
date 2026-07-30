@@ -63,6 +63,19 @@
       ]
     },
     {
+      "code": "open-folder",
+      "explain": "前往文件夹",
+      "icon": "folder.png",
+      "cmds": [
+        {
+          "type": "regex",
+          "match": "/^(?:(?:~?\\/[^/\\n\\r\\f\\v]+)+\\/?|[A-Za-z]:\\\\(?:[^\\\\/:*?\"<>|\\n\\r\\f\\v]+\\\\?)*)$/",
+          "label": "前往文件夹",
+          "minLength": 2
+        }
+      ]
+    },
+    {
       "code": "window-info",
       "explain": "窗口信息",
       "icon": "window-info.png",
@@ -77,8 +90,15 @@
           "type": "window",
           "label": "复制路径",
           "match": {
-            "app": ["Finder.app"]
+            "app": ["Finder.app", "explorer.exe"],
+            "className": ["", "CabinetWClass"]
           }
+        },
+        {
+          "type": "files",
+          "label": "复制路径",
+          "minLength": 1,
+          "maxLength": 1
         }
       ]
     },
@@ -91,8 +111,16 @@
           "type": "window",
           "label": "在终端打开",
           "match": {
-            "app": ["Finder.app"]
+            "app": ["Finder.app", "explorer.exe"],
+            "className": ["", "CabinetWClass"]
           }
+        },
+        {
+          "type": "files",
+          "label": "在终端打开",
+          "fileType": "directory",
+          "minLength": 1,
+          "maxLength": 1
         }
       ]
     },

@@ -2,8 +2,8 @@
   <div class="super-panel" @keydown="handleKeydown">
     <!-- 宫格模式：无剪贴板数据，显示固定指令 -->
     <template v-if="mode === 'pinned'">
-      <!-- 头部：根级 vs 文件夹视图 -->
-      <div v-if="!currentOpenFolder" class="search-header pinned-header">
+      <!-- 头部：头像 + 超级面板标题 -->
+      <div class="search-header pinned-header">
         <img
           :src="avatar"
           class="header-avatar clickable"
@@ -58,26 +58,10 @@
           </div>
         </div>
       </div>
-      <!-- 文件夹视图头部 -->
-      <div v-else class="search-header pinned-header">
-        <div class="header-menu-btn" title="返回" @click="navigateBack">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-            <path
-              d="M10 3L5 8l5 5"
-              stroke="currentColor"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </div>
-        <span class="header-text">{{ currentOpenFolder.name }}</span>
-        <div class="header-spacer" />
-      </div>
 
-      <!-- 根级固定列表：使用 Draggable 组件 -->
+      <!-- 固定列表：使用 Draggable 组件 -->
       <Draggable
-        v-if="!currentOpenFolder && pinnedCommands.length > 0"
+        v-if="pinnedCommands.length > 0"
         v-model="pinnedCommands"
         class="pinned-grid"
         :item-key="(item: any) => getItemKey(item)"
@@ -89,22 +73,16 @@
         chosen-class="chosen"
         @start="onDragStart"
         @end="onDragEnd"
-        @contextmenu.prevent.self="handleGridContextMenu"
       >
         <template #item="{ element: cmd, index }">
           <div
             class="grid-item"
             :data-item-key="getItemKey(cmd)"
             :class="{
-              selected: index === selectedIndex,
-              'folder-drop-target':
-                isDragging &&
-                !dragItemIsFolder &&
-                isFolder(cmd) &&
-                dragTargetFolderKey === getItemKey(cmd)
+              selected: index === selectedIndex
             }"
             style="cursor: move"
-            @click="isFolder(cmd) ? navigateToFolder(cmd, index) : launch(cmd)"
+            @click="isFolder(cmd) ? openFolderPopup(cmd, index) : launch(cmd)"
             @mouseenter="!isDragging && (selectedIndex = index)"
             @contextmenu.prevent="handleContextMenu(cmd)"
           >
@@ -125,19 +103,7 @@
                   <div v-else class="folder-thumb-empty" />
                 </template>
               </div>
-              <!-- 内联重命名 -->
-              <input
-                v-if="isRenamingFolder && renamingFolderIndex === index"
-                ref="folderNameInputRef"
-                v-model="folderNameInput"
-                class="folder-rename-input grid-rename-input"
-                maxlength="20"
-                @blur="confirmRenameFolder"
-                @keydown.enter="confirmRenameFolder"
-                @keydown.escape.stop="cancelRenameFolder"
-                @click.stop
-              />
-              <span v-else class="grid-name">{{ cmd.name }}</span>
+              <span class="grid-name">{{ cmd.name }}</span>
             </template>
             <!-- 普通指令图标 -->
             <template v-else>
@@ -156,55 +122,10 @@
           </div>
         </template>
       </Draggable>
-      <!-- 根级空状态 -->
-      <div
-        v-if="!currentOpenFolder && pinnedCommands.length === 0"
-        class="empty-state"
-        @contextmenu.prevent="handleGridContextMenu"
-      >
+      <!-- 空状态 -->
+      <div v-if="pinnedCommands.length === 0" class="empty-state">
         <span class="empty-text">暂无固定项目</span>
       </div>
-
-      <!-- 文件夹内容视图 -->
-      <template v-if="currentOpenFolder">
-        <Draggable
-          v-if="currentOpenFolder.items.length > 0"
-          v-model="currentOpenFolder.items"
-          class="pinned-grid"
-          :item-key="(item: any) => getItemKey(item)"
-          :animation="200"
-          ghost-class="ghost"
-          chosen-class="chosen"
-          @end="savePinnedCommands"
-        >
-          <template #item="{ element: cmd, index: idx }">
-            <div
-              class="grid-item"
-              :class="{ selected: idx === selectedIndex }"
-              style="cursor: move"
-              @click="launchFromFolder(cmd)"
-              @mouseenter="selectedIndex = idx"
-              @contextmenu.prevent="handleFolderItemContextMenu(cmd, idx)"
-            >
-              <img
-                v-if="cmd.icon && !iconErrors.has(getItemKey(cmd))"
-                :src="cmd.icon"
-                class="grid-icon"
-                draggable="false"
-                @error="iconErrors.add(getItemKey(cmd))"
-              />
-              <div v-else class="grid-icon-placeholder">
-                {{ cmd.name.charAt(0).toUpperCase() }}
-              </div>
-              <span class="grid-name">{{ cmd.name }}</span>
-            </div>
-          </template>
-        </Draggable>
-        <!-- 文件夹空状态 -->
-        <div v-if="currentOpenFolder.items.length === 0" class="empty-state">
-          <span class="empty-text">拖拽项目到此文件夹</span>
-        </div>
-      </template>
     </template>
 
     <!-- 列表模式：有搜索结果 -->
@@ -287,7 +208,6 @@
           :class="{ selected: index === selectedIndex }"
           @click="launch(result)"
           @mouseenter="selectedIndex = index"
-          @contextmenu.prevent="handleSearchResultContextMenu(result)"
         >
           <img
             v-if="result.icon && !iconErrors.has(getItemKey(result))"
@@ -316,29 +236,74 @@
       <span class="loading-text">加载中...</span>
     </div>
 
-    <!-- 底部工具栏 -->
-    <div v-if="mode !== 'loading'" class="panel-footer">
-      <div class="footer-spacer" />
-      <div
-        class="header-menu-btn"
-        :class="{ 'btn-disabled': !currentWindowInfo }"
-        :title="currentWindowInfo ? `屏蔽 ${currentWindowInfo.app} 弹出面板` : '屏蔽面板弹出'"
-        @click="addBlockedApp"
-      >
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.3" fill="none" />
-          <line
-            x1="3.4"
-            y1="12.6"
-            x2="12.6"
-            y2="3.4"
-            stroke="currentColor"
-            stroke-width="1.3"
-            stroke-linecap="round"
-          />
-        </svg>
+    <!-- 文件夹弹窗 - 覆盖式 -->
+    <Transition name="slide-up">
+      <div v-if="showFolderPopup && currentFolder" class="folder-popup-overlay">
+        <div class="folder-popup-backdrop" @click="closeFolderPopup" />
+        <div class="folder-popup-panel">
+          <div class="folder-popup-header">
+            <span
+              v-if="!isRenamingFolder"
+              class="folder-popup-title clickable"
+              @click="startRenameFolder"
+            >
+              {{ currentFolder.name }}
+            </span>
+            <input
+              v-else
+              ref="folderNameInputRef"
+              v-model="folderNameInput"
+              class="folder-rename-input"
+              maxlength="20"
+              @blur="confirmRenameFolder"
+              @keydown.enter="confirmRenameFolder"
+              @keydown.escape.stop="cancelRenameFolder"
+            />
+            <div class="header-menu-btn" title="关闭" @click="closeFolderPopup">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                <path
+                  d="M3 3l8 8M11 3l-8 8"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </div>
+          </div>
+          <draggable
+            v-if="currentFolder"
+            v-model="currentFolder.items"
+            class="folder-popup-grid"
+            :item-key="(item: any) => getItemKey(item)"
+            :animation="200"
+            ghost-class="ghost"
+            chosen-class="chosen"
+            @end="savePinnedCommands"
+          >
+            <template #item="{ element: cmd, index: idx }">
+              <div
+                class="grid-item"
+                style="cursor: move"
+                @click="launchFromFolder(cmd)"
+                @contextmenu.prevent="handleFolderItemContextMenu(cmd, idx)"
+              >
+                <img
+                  v-if="cmd.icon && !iconErrors.has(getItemKey(cmd))"
+                  :src="cmd.icon"
+                  class="grid-icon"
+                  draggable="false"
+                  @error="iconErrors.add(getItemKey(cmd))"
+                />
+                <div v-else class="grid-icon-placeholder">
+                  {{ cmd.name.charAt(0).toUpperCase() }}
+                </div>
+                <span class="grid-name">{{ cmd.name }}</span>
+              </div>
+            </template>
+          </draggable>
+        </div>
       </div>
-    </div>
+    </Transition>
 
     <!-- 窗口匹配底部滑出面板 -->
     <Transition name="slide-up">
@@ -359,30 +324,84 @@
             </div>
           </div>
           <div class="window-match-list">
-            <div
-              v-for="(item, index) in windowMatchResults"
-              :key="`wm-${item.path}-${item.featureCode || ''}`"
-              class="list-item"
-              :class="{ selected: index === windowMatchSelectedIndex }"
-              @click="launchWindowMatch(item)"
-              @mouseenter="windowMatchSelectedIndex = index"
-            >
-              <img
-                v-if="item.icon && !iconErrors.has(getItemKey(item))"
-                :src="item.icon"
-                class="list-icon"
-                draggable="false"
-                @error="iconErrors.add(getItemKey(item))"
-              />
-              <div v-else class="list-icon-placeholder">
-                {{ item.name.charAt(0).toUpperCase() }}
-              </div>
-              <div class="list-info">
-                <span class="list-name">{{ item.name }}</span>
-                <span v-if="item.pluginExplain" class="list-desc">{{ item.pluginExplain }}</span>
+            <div v-if="fileLocationJumpTargets.length > 0" class="window-match-section">
+              <div class="window-match-section-title">快捷跳转</div>
+              <div
+                v-for="(item, index) in fileLocationJumpTargets"
+                :key="getFileLocationJumpKey(item, index)"
+                class="list-item file-location-jump-item"
+                :class="{ selected: index === windowMatchSelectedIndex }"
+                @click="jumpToFileLocationTarget(item)"
+                @mouseenter="windowMatchSelectedIndex = index"
+              >
+                <div class="file-location-jump-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+                    <path
+                      d="M2.75 5.25A1.75 1.75 0 0 1 4.5 3.5h2.2c.4 0 .78.16 1.06.44l.8.8c.28.28.66.44 1.06.44h3.88a1.75 1.75 0 0 1 1.75 1.75v.82"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M2.75 7.75h12.5l-.9 5.15a1.75 1.75 0 0 1-1.72 1.45H4.37a1.75 1.75 0 0 1-1.72-1.45l-.9-5.15Z"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M9.15 10.15h4.1m0 0-1.5-1.5m1.5 1.5-1.5 1.5"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </div>
+                <div class="list-info">
+                  <span class="list-name">{{ formatFileLocationJumpPath(item) }}</span>
+                  <span v-if="item.title" class="list-desc">{{ item.title }}</span>
+                </div>
               </div>
             </div>
-            <div v-if="windowMatchResults.length === 0" class="empty-state window-match-empty">
+            <div v-if="windowMatchResults.length > 0" class="window-match-section">
+              <div v-if="fileLocationJumpTargets.length > 0" class="window-match-section-title">
+                窗口命令
+              </div>
+              <div
+                v-for="(item, index) in windowMatchResults"
+                :key="`wm-${item.path}-${item.featureCode || ''}`"
+                class="list-item"
+                :class="{
+                  selected: fileLocationJumpTargets.length + index === windowMatchSelectedIndex
+                }"
+                @click="launchWindowMatch(item)"
+                @mouseenter="windowMatchSelectedIndex = fileLocationJumpTargets.length + index"
+              >
+                <img
+                  v-if="item.icon && !iconErrors.has(getItemKey(item))"
+                  :src="item.icon"
+                  class="list-icon"
+                  draggable="false"
+                  @error="iconErrors.add(getItemKey(item))"
+                />
+                <div v-else class="list-icon-placeholder">
+                  {{ item.name.charAt(0).toUpperCase() }}
+                </div>
+                <div class="list-info">
+                  <span class="list-name">{{ item.name }}</span>
+                  <span v-if="item.pluginExplain" class="list-desc">{{ item.pluginExplain }}</span>
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="
+                windowMatchResults.length === 0 &&
+                fileLocationJumpTargets.length === 0 &&
+                !fileLocationJumpLoading
+              "
+              class="empty-state window-match-empty"
+            >
               <span class="empty-text">无匹配结果</span>
             </div>
           </div>
@@ -443,6 +462,40 @@ interface ClipboardContent {
   files?: Array<{ path: string; name: string; isDirectory: boolean }>
 }
 
+interface CurrentWindowInfo {
+  platform?: 'win32' | 'darwin'
+  kind?: 'windows-explorer' | 'windows-file-dialog' | 'mac-finder' | 'mac-file-dialog'
+  preciseTarget?: boolean
+  app?: string
+  title?: string
+  className?: string
+  hwnd?: number
+  windowId?: number
+  finderId?: number
+  bundleId?: string
+  pid?: number
+  path?: string
+  url?: string
+  axRole?: string
+  axSubrole?: string
+}
+
+interface FileLocationJumpTarget extends CurrentWindowInfo {}
+
+type FileLocationAddressBarTarget = Pick<
+  CurrentWindowInfo,
+  | 'platform'
+  | 'kind'
+  | 'preciseTarget'
+  | 'hwnd'
+  | 'windowId'
+  | 'finderId'
+  | 'bundleId'
+  | 'pid'
+  | 'axRole'
+  | 'axSubrole'
+>
+
 const mode = ref<'pinned' | 'search' | 'loading'>('loading')
 const pinnedCommands = ref<GridItem[]>([])
 const searchResults = ref<CommandItem[]>([])
@@ -457,20 +510,23 @@ const pendingTranslation = ref<{ text: string; sourceText?: string } | null>(nul
 const avatar = ref(defaultAvatar)
 const acrylicLightOpacity = ref(78)
 const acrylicDarkOpacity = ref(50)
-const primaryColor = ref('blue')
+const primaryColor = ref('green')
 const customColor = ref('#db2777')
 // 窗口匹配相关状态
 const showWindowMatch = ref(false)
 const windowMatchResults = ref<CommandItem[]>([])
 const windowMatchSelectedIndex = ref(0)
-const currentWindowInfo = ref<{ app?: string; title?: string } | null>(null)
+const currentWindowInfo = ref<CurrentWindowInfo | null>(null)
+const fileLocationJumpTargets = ref<FileLocationJumpTarget[]>([])
+const fileLocationJumpLoading = ref(false)
+let fileLocationJumpRequestId = 0
 // 窗口匹配图标闪动
 const windowMatchBlink = ref(false)
 
-// 文件夹导航相关状态
-const currentOpenFolder = ref<FolderItem | null>(null)
-const currentOpenFolderIndex = ref(-1)
-const renamingFolderIndex = ref(-1) // 根级视图中正在重命名的文件夹下标
+// 文件夹弹窗相关状态
+const showFolderPopup = ref(false)
+const currentFolder = ref<FolderItem | null>(null)
+const currentFolderIndex = ref(-1)
 const isRenamingFolder = ref(false)
 const folderNameInput = ref('')
 const folderNameInputRef = ref<HTMLInputElement | null>(null)
@@ -480,7 +536,6 @@ const isDragging = ref(false)
 const dragItemKey = ref('') // 被拖拽项的 key（身份标识）
 const dragSnapshot = ref<GridItem[]>([])
 const dragItemIsFolder = ref(false) // 被拖拽项是否是文件夹
-const dragTargetFolderKey = ref('') // 拖拽悬停的目标文件夹 key
 
 // 同步翻译
 function syncTranslationForClipboardContent(content: ClipboardContent | null): void {
@@ -497,6 +552,12 @@ function syncTranslationForClipboardContent(content: ClipboardContent | null): v
   translationText.value = ''
 }
 
+/**
+ * 获取指定主题色在当前明暗模式下对应的颜色值。
+ * @param colorName 主题色名称
+ * @param isDark 当前是否为暗色模式
+ * @returns 可用于 CSS 的十六进制颜色值
+ */
 function getThemeColor(colorName: string, isDark: boolean): string {
   const colors: Record<string, { light: string; dark: string }> = {
     blue: { light: '#0284c7', dark: '#38bdf8' },
@@ -510,7 +571,8 @@ function getThemeColor(colorName: string, isDark: boolean): string {
   if (color) {
     return isDark ? color.dark : color.light
   }
-  return isDark ? '#38bdf8' : '#0284c7'
+  // 非法或未知名称统一回退到产品默认的绿色。
+  return isDark ? '#34d399' : '#059669'
 }
 
 function applyPrimaryColor(): void {
@@ -592,35 +654,10 @@ async function savePinnedCommands(): Promise<void> {
 // 拖动排序结束后保存顺序
 async function onDragEnd(): Promise<void> {
   isDragging.value = false
-  const wasDragFolder = dragItemIsFolder.value
-  const targetKey = dragTargetFolderKey.value
-  const sourceKey = dragItemKey.value
   dragItemKey.value = ''
   dragItemIsFolder.value = false
-  dragTargetFolderKey.value = ''
-
-  // 非文件夹项拖入文件夹
-  if (!wasDragFolder && targetKey) {
-    // 从快照恢复（因为 onDragMove 返回 false 阻止了排序，但列表可能已部分变动）
-    pinnedCommands.value = JSON.parse(JSON.stringify(dragSnapshot.value))
-    dragSnapshot.value = []
-
-    const folderIdx = pinnedCommands.value.findIndex(
-      (item) => isFolder(item) && getItemKey(item) === targetKey
-    )
-    const draggedIdx = pinnedCommands.value.findIndex((item) => getItemKey(item) === sourceKey)
-    if (folderIdx >= 0 && draggedIdx >= 0) {
-      const folder = pinnedCommands.value[folderIdx]
-      if (isFolder(folder)) {
-        const draggedItem = pinnedCommands.value.splice(draggedIdx, 1)[0] as CommandItem
-        folder.items.push(draggedItem)
-        savePinnedCommands()
-        return
-      }
-    }
-  }
-
   dragSnapshot.value = []
+
   savePinnedCommands()
 }
 
@@ -645,6 +682,16 @@ function moveOutOfFolder(folderIndex: number, itemIndex: number): void {
   const item = folder.items.splice(itemIndex, 1)[0]
   pinnedCommands.value.splice(folderIndex + 1, 0, item)
 
+  // 文件夹只剩 1 个指令时自动解散
+  if (folder.items.length <= 1) {
+    const lastItem = folder.items[0]
+    pinnedCommands.value.splice(folderIndex, 1, ...(lastItem ? [lastItem] : []))
+    closeFolderPopup()
+  } else if (showFolderPopup.value && currentFolder.value) {
+    // 更新弹窗中的文件夹引用
+    currentFolder.value = folder
+  }
+
   savePinnedCommands()
 }
 
@@ -654,6 +701,15 @@ function unpinFromFolder(folderIndex: number, itemIndex: number): void {
   if (!isFolder(folder)) return
 
   folder.items.splice(itemIndex, 1)
+
+  if (folder.items.length <= 1) {
+    const lastItem = folder.items[0]
+    pinnedCommands.value.splice(folderIndex, 1, ...(lastItem ? [lastItem] : []))
+    closeFolderPopup()
+  } else if (showFolderPopup.value && currentFolder.value) {
+    currentFolder.value = folder
+  }
+
   savePinnedCommands()
 }
 
@@ -675,60 +731,14 @@ function deleteFolder(folderIndex: number): void {
   savePinnedCommands()
 }
 
-// 搜索结果右键菜单
-async function handleSearchResultContextMenu(cmd: CommandItem): Promise<void> {
-  const isPinned = pinnedCommands.value.some((item) => {
-    if (isFolder(item)) {
-      return item.items.some(
-        (i) => i.path === cmd.path && i.featureCode === cmd.featureCode && i.name === cmd.name
-      )
-    }
-    return item.path === cmd.path && item.featureCode === cmd.featureCode && item.name === cmd.name
-  })
-
-  const menuItems = isPinned
-    ? [
-        {
-          id: `unpin-super-panel:${JSON.stringify({ path: cmd.path, featureCode: cmd.featureCode })}`,
-          label: '从超级面板取消固定'
-        }
-      ]
-    : [
-        {
-          id: `pin-super-panel:${JSON.stringify({
-            name: cmd.name,
-            path: cmd.path,
-            icon: cmd.icon,
-            type: cmd.type,
-            featureCode: cmd.featureCode,
-            pluginName: cmd.pluginName,
-            pluginExplain: cmd.pluginExplain,
-            cmdType: cmd.cmdType
-          })}`,
-          label: '固定到超级面板'
-        }
-      ]
-  await window.ztools.showContextMenu(menuItems)
-}
-
-// 固定列表空白区域右键菜单
-async function handleGridContextMenu(): Promise<void> {
-  const menuItems = [{ id: 'create-new-folder', label: '新建文件夹' }]
-  await window.ztools.showContextMenu(menuItems)
-}
-
-// 固定列表右键菜单
+// 右键菜单
 async function handleContextMenu(cmd: GridItem): Promise<void> {
   if (isFolder(cmd)) {
     const folderIndex = pinnedCommands.value.indexOf(cmd)
     const menuItems = [
-      { id: `rename-folder:${folderIndex}`, label: '重命名' },
-      ...(cmd.items.length > 0
-        ? [{ id: `ungroup-folder:${folderIndex}`, label: '解散文件夹' }]
-        : []),
-      { id: `delete-folder:${folderIndex}`, label: '删除文件夹' },
-      { type: 'separator' as const },
-      { id: 'create-new-folder', label: '新建文件夹' }
+      { id: `rename-folder:${folderIndex}`, label: '重命名文件夹' },
+      { id: `ungroup-folder:${folderIndex}`, label: '解散文件夹' },
+      { id: `delete-folder:${folderIndex}`, label: '删除文件夹' }
     ]
     await window.ztools.showContextMenu(menuItems)
   } else {
@@ -756,102 +766,69 @@ async function handleContextMenu(cmd: GridItem): Promise<void> {
       {
         id: `unpin:${JSON.stringify({ path: cmd.path, featureCode: cmd.featureCode })}`,
         label: '取消固定'
-      },
-      { type: 'separator' as const },
-      { id: 'create-new-folder', label: '新建文件夹' }
+      }
     ]
     await window.ztools.showContextMenu(menuItems)
   }
 }
 
-// ========== 文件夹导航 ==========
-function navigateToFolder(folder: FolderItem, index: number): void {
-  currentOpenFolder.value = folder
-  currentOpenFolderIndex.value = index
+// ========== 文件夹弹窗 ==========
+function openFolderPopup(folder: FolderItem, index: number): void {
+  currentFolder.value = folder
+  currentFolderIndex.value = index
+  showFolderPopup.value = true
   isRenamingFolder.value = false
-  renamingFolderIndex.value = -1
-  selectedIndex.value = 0
 }
 
-function navigateBack(): void {
-  currentOpenFolder.value = null
-  currentOpenFolderIndex.value = -1
+function closeFolderPopup(): void {
+  showFolderPopup.value = false
+  currentFolder.value = null
+  currentFolderIndex.value = -1
   isRenamingFolder.value = false
-  selectedIndex.value = 0
 }
 
 function launchFromFolder(cmd: CommandItem): void {
-  navigateBack()
+  closeFolderPopup()
   launch(cmd)
 }
 
-// ========== 新建文件夹 ==========
-function createNewFolder(): void {
-  const folder: FolderItem = {
-    isFolder: true,
-    id: generateFolderId(),
-    name: '新建文件夹',
-    items: []
-  }
-  pinnedCommands.value.push(folder)
-  savePinnedCommands()
-  // 新建后自动进入重命名
-  const newIndex = pinnedCommands.value.length - 1
-  renamingFolderIndex.value = newIndex
-  isRenamingFolder.value = true
-  folderNameInput.value = folder.name
-  nextTick(() => {
-    folderNameInputRef.value?.focus()
-    folderNameInputRef.value?.select()
-  })
-}
-
 // ========== 文件夹重命名 ==========
-function startRenameFolderAtIndex(folderIndex: number): void {
-  const folder = pinnedCommands.value[folderIndex]
-  if (!folder || !isFolder(folder)) return
-  renamingFolderIndex.value = folderIndex
+function startRenameFolder(): void {
+  if (!currentFolder.value) return
   isRenamingFolder.value = true
-  folderNameInput.value = folder.name
-  nextTick(() => {
+  folderNameInput.value = currentFolder.value.name
+  setTimeout(() => {
     folderNameInputRef.value?.focus()
     folderNameInputRef.value?.select()
-  })
+  }, 200)
 }
 
 function confirmRenameFolder(): void {
-  if (!isRenamingFolder.value || renamingFolderIndex.value < 0) return
-  const folder = pinnedCommands.value[renamingFolderIndex.value]
-  if (!folder || !isFolder(folder)) {
-    cancelRenameFolder()
-    return
-  }
+  if (!currentFolder.value || !isRenamingFolder.value) return
   const newName = folderNameInput.value.trim()
-  if (newName && newName !== folder.name) {
-    folder.name = newName
+  if (newName && newName !== currentFolder.value.name) {
+    currentFolder.value.name = newName
     savePinnedCommands()
   }
   isRenamingFolder.value = false
-  renamingFolderIndex.value = -1
 }
 
 function cancelRenameFolder(): void {
   isRenamingFolder.value = false
-  renamingFolderIndex.value = -1
 }
 
-// ========== 文件夹内右键菜单 ==========
+// ========== 文件夹弹窗内右键菜单 ==========
 async function handleFolderItemContextMenu(
   _cmd: CommandItem,
   indexInFolder: number
 ): Promise<void> {
   const menuItems = [
     {
-      id: `move-out:${currentOpenFolderIndex.value}:${indexInFolder}`,
+      id: `move-out:${currentFolderIndex.value}:${indexInFolder}`,
       label: '移出文件夹'
     },
     {
-      id: `unpin-from-folder:${currentOpenFolderIndex.value}:${indexInFolder}`,
+      id: `unpin-from-folder:${currentFolderIndex.value}:${indexInFolder}`,
       label: '取消固定'
     }
   ]
@@ -864,35 +841,14 @@ function onDragStart(evt: any): void {
   const item = pinnedCommands.value[idx]
   dragItemKey.value = item ? getItemKey(item) : ''
   dragItemIsFolder.value = item ? isFolder(item) : false
-  dragTargetFolderKey.value = ''
   dragSnapshot.value = JSON.parse(JSON.stringify(pinnedCommands.value))
 }
 
 /**
  * vuedraggable 的 move 回调。
- * 禁止文件夹拖入文件夹。
  */
-function onDragMove(evt: any): boolean | void {
-  if (!isDragging.value) return
-  const relatedEl = evt.related as HTMLElement
-  const relatedKey = relatedEl?.getAttribute('data-item-key') || ''
-
-  // 文件夹不能拖入另一个文件夹
-  if (dragItemIsFolder.value) {
-    if (relatedKey.startsWith('folder-')) {
-      return false
-    }
-    return
-  }
-
-  // 非文件夹项悬停到文件夹上时，阻止排序交换，记录目标文件夹
-  if (relatedKey.startsWith('folder-')) {
-    dragTargetFolderKey.value = relatedKey
-    return false
-  }
-
-  // 悬停在非文件夹项上，清除目标
-  dragTargetFolderKey.value = ''
+function onDragMove(): boolean | void {
+  if (!isDragging.value || dragItemIsFolder.value) return
 }
 
 // 返回固定列表
@@ -916,6 +872,8 @@ function openWindowMatch(): void {
   showWindowMatch.value = true
   windowMatchBlink.value = false
   windowMatchSelectedIndex.value = 0
+  fileLocationJumpTargets.value = []
+  loadFileLocationJumpTargets()
   // 如果已有结果（自动搜索过），直接使用；否则发起搜索
   if (windowMatchResults.value.length === 0 && currentWindowInfo.value) {
     window.ztools.superPanelSearchWindowCommands(
@@ -927,12 +885,282 @@ function openWindowMatch(): void {
 // 关闭窗口匹配面板
 function closeWindowMatch(): void {
   showWindowMatch.value = false
+  fileLocationJumpRequestId++
+}
+
+// 判断当前触发窗口是否为可精确定位的文件位置窗口
+async function getCurrentFileLocationWindowKind(): Promise<CurrentWindowInfo['kind'] | null> {
+  const info = currentWindowInfo.value
+  console.log('object', info)
+  if (!info) return null
+
+  const platform = window.ztools.getPlatform()
+  if (info.preciseTarget && info.kind) {
+    if (
+      info.kind === 'windows-explorer' &&
+      platform === 'win32' &&
+      hasWindowsAddressBarTarget(info)
+    ) {
+      return info.kind
+    }
+    if (
+      info.kind === 'windows-file-dialog' &&
+      platform === 'win32' &&
+      hasWindowsAddressBarTarget(info)
+    ) {
+      return info.kind
+    }
+    if (info.kind === 'mac-finder' && platform === 'darwin' && hasMacAddressBarTarget(info)) {
+      return info.kind
+    }
+    if (info.kind === 'mac-file-dialog' && platform === 'darwin' && hasMacAddressBarTarget(info)) {
+      return info.kind
+    }
+  }
+
+  if (platform === 'win32' && hasWindowsAddressBarTarget(info)) {
+    if (info.className === 'CabinetWClass' || info.className === 'ExploreWClass') {
+      return 'windows-explorer'
+    }
+    if (await isWindowsFileDialogWindow(info)) {
+      return 'windows-file-dialog'
+    }
+  }
+
+  return null
+}
+
+// 判断 Windows 当前窗口是否为可跳转的文件对话框
+async function isWindowsFileDialogWindow(info: CurrentWindowInfo): Promise<boolean> {
+  if (info.className !== '#32770' || !info.hwnd) return false
+
+  try {
+    const result = await window.ztools.superPanelIsFileLocationWindow(info.hwnd)
+    return result.supported
+  } catch (error) {
+    console.error('[SuperPanel] 判断 Windows 文件对话框失败:', error)
+  }
+
+  return isCommonWindowsFileDialogTitle(info.title)
+}
+
+// 判断 Windows 文件对话框的常见标题
+function isCommonWindowsFileDialogTitle(title?: string): boolean {
+  return /^(打开|开启|选择|另存为|保存|Open|Choose|Select|Save|Save As)$/i.test(title?.trim() || '')
+}
+
+// 判断 Windows 当前窗口是否有可传给地址栏设置的窗口句柄
+function hasWindowsAddressBarTarget(info: CurrentWindowInfo): boolean {
+  return typeof info.hwnd === 'number' && Number.isFinite(info.hwnd) && info.hwnd > 0
+}
+
+function hasMacAddressBarTarget(info: CurrentWindowInfo): boolean {
+  if (!info.preciseTarget) return false
+  if (info.kind === 'mac-finder') {
+    return typeof info.finderId === 'number' && Number.isFinite(info.finderId) && info.finderId > 0
+  }
+  if (info.kind === 'mac-file-dialog') {
+    return typeof info.pid === 'number' && Number.isFinite(info.pid) && info.pid > 0
+  }
+  return false
+}
+
+// 标准化文件位置字符串用于比较
+function normalizeFileLocation(value?: string): string | null {
+  if (!value) return null
+  let normalized = value.trim()
+  if (!normalized) return null
+
+  normalized = normalized.replace(/^file:\/\/\//i, '')
+  normalized = normalized.replace(/^file:\/\//i, '')
+  normalized = normalized.replace(/^\/([A-Za-z]:\/)/, '$1')
+
+  try {
+    normalized = decodeURIComponent(normalized)
+  } catch {
+    // 保留原值用于后续比较
+  }
+
+  normalized = normalized.replace(/\\/g, '/')
+  if (window.ztools.getPlatform() === 'win32') {
+    normalized = normalized.toLowerCase()
+  }
+  return normalized.replace(/\/+$/, '')
+}
+
+// 比较两个文件位置字段是否指向同一地址
+function isSameFileLocation(a?: string, b?: string): boolean {
+  const left = normalizeFileLocation(a)
+  const right = normalizeFileLocation(b)
+  return Boolean(left && right && left === right)
+}
+
+// 生成快捷跳转列表项的稳定 key
+function getFileLocationJumpKey(target: FileLocationJumpTarget, index: number): string {
+  return [target.path, target.url, target.hwnd, target.title, target.bundleId, target.pid, index]
+    .filter((part) => part !== undefined && part !== null && part !== '')
+    .join('|')
+}
+
+// 判断快捷跳转目标是否为当前窗口
+function isCurrentFileLocationTarget(
+  target: FileLocationJumpTarget,
+  currentWindow: CurrentWindowInfo
+): boolean {
+  if (currentWindow.hwnd && target.hwnd) {
+    return target.hwnd === currentWindow.hwnd
+  }
+  if (currentWindow.finderId && target.finderId) {
+    return target.finderId === currentWindow.finderId
+  }
+  if (currentWindow.windowId && target.windowId) {
+    return target.windowId === currentWindow.windowId
+  }
+  return (
+    isSameFileLocation(target.path, currentWindow.path) ||
+    isSameFileLocation(target.url, currentWindow.url) ||
+    isSameFileLocation(target.path, currentWindow.url) ||
+    isSameFileLocation(target.url, currentWindow.path)
+  )
+}
+
+// 加载其它文件位置窗口作为快捷跳转目标
+async function loadFileLocationJumpTargets(): Promise<void> {
+  fileLocationJumpTargets.value = []
+  const requestId = ++fileLocationJumpRequestId
+  const currentKind = await getCurrentFileLocationWindowKind()
+  if (requestId !== fileLocationJumpRequestId) {
+    return
+  }
+  if (!currentKind) {
+    console.log(
+      '[SuperPanel] 当前窗口不是文件位置窗口，跳过快捷跳转目标加载:',
+      currentWindowInfo.value
+    )
+    return
+  }
+
+  const currentWindow = currentWindowInfo.value
+  fileLocationJumpLoading.value = true
+
+  try {
+    const rawWindows = (await window.ztools.superPanelGetFileLocationWindows()) as Array<
+      FileLocationJumpTarget | string
+    >
+    const windows = (rawWindows || []).map((item) =>
+      typeof item === 'string' ? { path: item, url: item } : item
+    )
+    if (requestId !== fileLocationJumpRequestId) {
+      return
+    }
+
+    fileLocationJumpTargets.value = (windows || [])
+      .filter((item) => item?.path || item?.url)
+      .filter((item) => currentWindow && !isCurrentFileLocationTarget(item, currentWindow))
+    windowMatchSelectedIndex.value = 0
+    console.log('[SuperPanel] 文件位置快捷跳转目标已加载:', {
+      currentKind,
+      currentWindow,
+      total: windows?.length || 0,
+      targets: fileLocationJumpTargets.value.length
+    })
+  } catch (error) {
+    console.error('[SuperPanel] 加载文件位置快捷跳转失败:', error)
+    fileLocationJumpTargets.value = []
+  } finally {
+    if (requestId === fileLocationJumpRequestId) {
+      fileLocationJumpLoading.value = false
+    }
+  }
+}
+
+// 格式化快捷跳转路径展示文本
+function formatFileLocationJumpPath(target: FileLocationJumpTarget): string {
+  const rawPath = target.path || target.url || target.title || ''
+  if (/^file:\/\/\//i.test(rawPath)) {
+    const withoutScheme = rawPath.replace(/^file:\/\/\//i, '')
+    return withoutScheme.replace(/^\/([A-Za-z]:\/)/, '$1')
+  }
+  return rawPath.replace(/^file:\/\//i, '')
+}
+
+// 生成可安全传递给 IPC 的文件位置窗口标识
+function toFileLocationAddressBarTarget(
+  windowInfo: CurrentWindowInfo
+): FileLocationAddressBarTarget | null {
+  const platform = window.ztools.getPlatform()
+  if (platform === 'win32') {
+    return hasWindowsAddressBarTarget(windowInfo) ? { hwnd: windowInfo.hwnd } : null
+  }
+  if (platform === 'darwin' && hasMacAddressBarTarget(windowInfo)) {
+    return {
+      platform: 'darwin',
+      kind: windowInfo.kind,
+      preciseTarget: windowInfo.preciseTarget,
+      windowId: windowInfo.windowId,
+      finderId: windowInfo.finderId,
+      bundleId: windowInfo.bundleId,
+      pid: windowInfo.pid,
+      axRole: windowInfo.axRole,
+      axSubrole: windowInfo.axSubrole
+    }
+  }
+  return null
+}
+
+// 将当前文件位置窗口跳转到目标路径
+async function jumpToFileLocationTarget(target: FileLocationJumpTarget): Promise<void> {
+  const currentWindow = currentWindowInfo.value
+  const address = target.path || target.url
+  if (!currentWindow || !address) return
+
+  try {
+    const addressBarTarget = toFileLocationAddressBarTarget(currentWindow)
+    if (!addressBarTarget) return
+
+    console.log('[SuperPanel] 准备执行文件位置快捷跳转:', {
+      currentWindow: addressBarTarget,
+      target,
+      address
+    })
+    const success = await window.ztools.superPanelSetFileLocationAddressBar(
+      addressBarTarget,
+      address
+    )
+    console.log('[SuperPanel] 文件位置快捷跳转结果:', success)
+    if (success) {
+      closeWindowMatch()
+      window.close()
+    }
+  } catch (error) {
+    console.error('[SuperPanel] 文件位置快捷跳转失败:', error)
+  }
 }
 
 // 从窗口匹配面板启动指令
 async function launchWindowMatch(cmd: CommandItem): Promise<void> {
   closeWindowMatch()
   await launch(cmd)
+}
+
+// 获取窗口匹配面板可操作项总数
+function getWindowMatchItemCount(): number {
+  return fileLocationJumpTargets.value.length + windowMatchResults.value.length
+}
+
+// 启动当前选中的窗口匹配面板项
+function launchSelectedWindowMatchItem(): void {
+  const jumpTarget = fileLocationJumpTargets.value[windowMatchSelectedIndex.value]
+  if (jumpTarget) {
+    jumpToFileLocationTarget(jumpTarget)
+    return
+  }
+
+  const commandIndex = windowMatchSelectedIndex.value - fileLocationJumpTargets.value.length
+  const command = windowMatchResults.value[commandIndex]
+  if (command) {
+    launchWindowMatch(command)
+  }
 }
 
 function getItemKey(item: GridItem): string {
@@ -944,10 +1172,7 @@ function getItemKey(item: GridItem): string {
 
 // 获取当前显示的列表
 function getCurrentList(): (GridItem | CommandItem)[] {
-  if (mode.value === 'pinned') {
-    return currentOpenFolder.value ? currentOpenFolder.value.items : pinnedCommands.value
-  }
-  return searchResults.value
+  return mode.value === 'pinned' ? pinnedCommands.value : searchResults.value
 }
 
 // 启动指令（携带剪贴板内容和窗口信息）
@@ -970,10 +1195,36 @@ async function launch(cmd: CommandItem): Promise<void> {
 
 // 键盘导航
 function handleKeydown(event: KeyboardEvent): void {
-  // 重命名中不处理导航键
-  if (isRenamingFolder.value) return
+  if (showWindowMatch.value) {
+    const itemCount = getWindowMatchItemCount()
+    switch (event.key) {
+      case 'ArrowUp':
+        event.preventDefault()
+        if (itemCount > 0 && windowMatchSelectedIndex.value > 0) {
+          windowMatchSelectedIndex.value--
+        }
+        break
+      case 'ArrowDown':
+        event.preventDefault()
+        if (itemCount > 0 && windowMatchSelectedIndex.value < itemCount - 1) {
+          windowMatchSelectedIndex.value++
+        }
+        break
+      case 'Enter':
+        event.preventDefault()
+        launchSelectedWindowMatchItem()
+        break
+      case 'Escape':
+        event.preventDefault()
+        closeWindowMatch()
+        break
+    }
+    scrollToSelected()
+    return
+  }
 
   const list = getCurrentList()
+  if (list.length === 0) return
 
   if (mode.value === 'pinned') {
     // 宫格模式：3 列布局，支持上下左右
@@ -1008,21 +1259,16 @@ function handleKeydown(event: KeyboardEvent): void {
         {
           const item = list[selectedIndex.value]
           if (item && isFolder(item)) {
-            const realIndex = pinnedCommands.value.indexOf(item)
-            navigateToFolder(item, realIndex)
+            openFolderPopup(item, selectedIndex.value)
           } else if (item) {
-            if (currentOpenFolder.value) {
-              launchFromFolder(item as CommandItem)
-            } else {
-              launch(item as CommandItem)
-            }
+            launch(item as CommandItem)
           }
         }
         break
       case 'Escape':
         event.preventDefault()
-        if (currentOpenFolder.value) {
-          navigateBack()
+        if (showFolderPopup.value) {
+          closeFolderPopup()
         } else {
           window.close()
         }
@@ -1051,7 +1297,11 @@ function handleKeydown(event: KeyboardEvent): void {
         break
       case 'Escape':
         event.preventDefault()
-        window.close()
+        if (showFolderPopup.value) {
+          closeFolderPopup()
+        } else {
+          window.close()
+        }
         break
     }
   }
@@ -1094,17 +1344,14 @@ onMounted(() => {
       data.commands?.length || data.results?.length || 0
     )
     // 保存窗口信息
-    if (data.windowInfo) {
-      currentWindowInfo.value = data.windowInfo
-    }
-    // 收到新数据时关闭窗口匹配面板、重置闪动状态、重置文件夹导航
+    currentWindowInfo.value = data.windowInfo ?? null
+    // 收到新数据时关闭窗口匹配面板、重置闪动状态
     showWindowMatch.value = false
+    fileLocationJumpRequestId++
     windowMatchBlink.value = false
     windowMatchResults.value = []
-    currentOpenFolder.value = null
-    currentOpenFolderIndex.value = -1
-    isRenamingFolder.value = false
-    renamingFolderIndex.value = -1
+    fileLocationJumpTargets.value = []
+    fileLocationJumpLoading.value = false
 
     // 自动发起窗口匹配搜索（用于判断是否需要闪动图标）
     if (data.windowInfo) {
@@ -1247,7 +1494,11 @@ onMounted(() => {
       }
     } else if (command.startsWith('rename-folder:')) {
       const folderIndex = parseInt(command.replace('rename-folder:', ''))
-      startRenameFolderAtIndex(folderIndex)
+      const folder = pinnedCommands.value[folderIndex]
+      if (folder && isFolder(folder)) {
+        openFolderPopup(folder, folderIndex)
+        nextTick(() => startRenameFolder())
+      }
     } else if (command.startsWith('ungroup-folder:')) {
       const folderIndex = parseInt(command.replace('ungroup-folder:', ''))
       ungroupFolder(folderIndex)
@@ -1278,22 +1529,6 @@ onMounted(() => {
           addToFolder(folderIdx, itemIdx)
         }
       }
-    } else if (command.startsWith('pin-super-panel:')) {
-      const jsonStr = command.replace('pin-super-panel:', '')
-      try {
-        const cmd = JSON.parse(jsonStr)
-        await window.ztools.pinToSuperPanel(cmd)
-      } catch (error) {
-        console.error('[SuperPanel] 固定到超级面板失败:', error)
-      }
-    } else if (command.startsWith('unpin-super-panel:')) {
-      const jsonStr = command.replace('unpin-super-panel:', '')
-      try {
-        const { path, featureCode } = JSON.parse(jsonStr)
-        await window.ztools.unpinSuperPanelCommand(path, featureCode)
-      } catch (error) {
-        console.error('[SuperPanel] 取消固定失败:', error)
-      }
     } else if (command.startsWith('new-folder-with:')) {
       const itemIdx = parseInt(command.replace('new-folder-with:', ''))
       if (itemIdx >= 0 && itemIdx < pinnedCommands.value.length) {
@@ -1307,12 +1542,11 @@ onMounted(() => {
           }
           pinnedCommands.value.splice(itemIdx, 1, folder)
           savePinnedCommands()
-          // 自动触发重命名
-          startRenameFolderAtIndex(itemIdx)
+          // 自动触发展开改名
+          openFolderPopup(folder, itemIdx)
+          nextTick(() => startRenameFolder())
         }
       }
-    } else if (command === 'create-new-folder') {
-      createNewFolder()
     }
   })
 
@@ -1737,6 +1971,55 @@ onUnmounted(() => {
   min-height: 0;
 }
 
+.window-match-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.window-match-section + .window-match-section {
+  margin-top: 6px;
+}
+
+.window-match-section-title {
+  padding: 6px 8px 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.file-location-jump-item {
+  align-items: flex-start;
+}
+
+.file-location-jump-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
+  color: var(--primary-color);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-location-jump-icon svg {
+  display: block;
+}
+
+.file-location-jump-item .list-name {
+  font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
 .window-match-empty {
   min-height: 60px;
 }
@@ -1789,7 +2072,7 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   border-radius: 2px;
-  background: var(--primary-color, #0284c7);
+  background: var(--primary-color, #059669);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1804,36 +2087,97 @@ onUnmounted(() => {
 }
 
 /* ========== 拖拽合并预览 ========== */
-.folder-drop-target {
-  transform: scale(1.08);
-  outline: 2px solid var(--primary-color, #0284c7);
-  outline-offset: -2px;
+/* ========== 文件夹弹窗 ========== */
+.folder-popup-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
   border-radius: 10px;
-  transition:
-    transform 0.15s,
-    outline 0.15s;
 }
 
-/* ========== 根级内联重命名 ========== */
+.folder-popup-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.folder-popup-panel {
+  position: relative;
+  z-index: 1;
+  background: #f4f4f4;
+  border-top: 1px solid var(--divider-color);
+  border-radius: 12px 12px 0 0;
+  max-height: 75%;
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  .folder-popup-panel {
+    background: #303133;
+  }
+}
+
+.folder-popup-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--divider-color);
+  flex-shrink: 0;
+}
+
+.folder-popup-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-color);
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+  transition: background 0.15s;
+}
+
+.folder-popup-title:hover {
+  background: var(--hover-bg);
+}
+
 .folder-rename-input {
   font-size: 13px;
   font-weight: 600;
   color: var(--text-color);
   background: var(--control-bg, rgba(0, 0, 0, 0.05));
-  border: 1px solid var(--primary-color, #0284c7);
+  border: 1px solid var(--primary-color, #059669);
   border-radius: 4px;
   padding: 2px 6px;
   outline: none;
+  flex: 1;
+  max-width: 160px;
 }
 
-.grid-rename-input {
-  font-size: 11px;
-  text-align: center;
-  width: calc(100% - 4px);
-  max-width: none;
-  padding: 1px 4px;
-  margin: 0 2px;
-  pointer-events: auto;
+.folder-popup-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 8px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+/* 文件夹弹窗共用 slide-up 过渡动画 */
+.slide-up-enter-active .folder-popup-panel,
+.slide-up-leave-active .folder-popup-panel {
+  transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.slide-up-enter-from .folder-popup-panel,
+.slide-up-leave-to .folder-popup-panel {
+  transform: translateY(100%);
 }
 
 /* ========== 窗口匹配图标闪动 ========== */
