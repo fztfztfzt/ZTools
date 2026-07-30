@@ -2,7 +2,7 @@ import { app } from 'electron'
 import { promises as fs } from 'fs'
 import path from 'path'
 import yaml from 'yaml'
-import { GITHUB_LATEST_RELEASE_URL } from '@shared/updateSource'
+import { GITHUB_LATEST_RELEASE_URL, GITHUB_OWNER, GITHUB_REPO } from '@shared/updateSource'
 import { EXPECTED_ELECTRON_VERSION } from '../runtimeCompatibility'
 
 export const MAC_APP_ID = 'top.z-tools'
@@ -101,8 +101,8 @@ export async function getMacInstallCompatibility(): Promise<MacInstallCompatibil
     const updateConfig = yaml.parse(await fs.readFile(updateConfigPath, 'utf8'))
     hasUpdateConfig =
       updateConfig?.provider === 'github' &&
-      updateConfig?.owner === 'ZToolsCenter' &&
-      updateConfig?.repo === 'ZTools'
+      updateConfig?.owner === GITHUB_OWNER &&
+      updateConfig?.repo === GITHUB_REPO
   } catch {
     hasUpdateConfig = false
   }

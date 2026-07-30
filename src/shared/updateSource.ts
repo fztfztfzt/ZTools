@@ -1,4 +1,6 @@
-export const GITHUB_REPOSITORY_URL = 'https://github.com/fztfztfzt/ZTools'
+export const GITHUB_OWNER = 'fztfztfzt'
+export const GITHUB_REPO = 'ZTools'
+export const GITHUB_REPOSITORY_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`
 export const GITHUB_RELEASES_URL = `${GITHUB_REPOSITORY_URL}/releases`
 export const GITHUB_LATEST_RELEASE_URL = `${GITHUB_RELEASES_URL}/latest`
 
