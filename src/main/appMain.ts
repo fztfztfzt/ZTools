@@ -30,7 +30,6 @@ import { useAppKitWindowCornerMask } from './core/native'
 import pluginManager from './managers/pluginManager'
 import windowManager from './managers/windowManager'
 import superPanelManager from './core/superPanelManager'
-import shellContextMenu from './core/shellContextMenu'
 import { normalizeWindowBackground, type WindowBackground } from '@shared/windowBackground'
 
 const isE2ETest = process.env.ZTOOLS_E2E === '1'
@@ -149,12 +148,6 @@ if (platform.isMacOS) {
 }
 
 app.on('second-instance', (_event, argv) => {
-  // Windows: 资源管理器右键菜单固定文件时，仅处理固定请求而不唤起主窗口。
-  if (shellContextMenu.handlePinArgs(argv)) {
-    console.log('[Main] 第二实例处理固定到超级面板')
-    return
-  }
-
   // Windows: 检查命令行参数中是否有 .zpx 文件路径
   const zpxPath = argv.find((arg) => arg.endsWith('.zpx'))
   if (zpxPath) {
@@ -411,11 +404,6 @@ app.whenReady().then(async () => {
   }
 
   applicationInitialized = true
-
-  // 处理启动时的资源管理器右键菜单固定参数。
-  if (shellContextMenu.handlePinArgs(process.argv)) {
-    console.log('[Main] 启动时处理固定到超级面板')
-  }
 
   // 处理文件关联打开：macOS pending 文件 / Windows 命令行参数
   const zpxFromArgs =

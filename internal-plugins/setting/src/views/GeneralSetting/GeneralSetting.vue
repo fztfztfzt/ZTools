@@ -234,10 +234,6 @@ const ignoreHotkeysOnFullscreen = ref(false)
 
 // 超级面板翻译设置（开关已迁移到「提供商 → 翻译」，这里仅保留字段以兼容历史持久化数据）
 const superPanelTranslateEnabled = ref(false)
-
-// 资源管理器右键菜单
-const shellContextMenuEnabled = ref(false)
-
 // 超级面板触发模式（计算属性）
 const superPanelTriggerMode = computed({
   get: () => {
@@ -920,34 +916,6 @@ async function handleSuperPanelLongPressMsChange(): Promise<void> {
   }
 }
 
-// 处理资源管理器右键菜单开关变化
-async function handleShellContextMenuChange(): Promise<void> {
-  try {
-    if (shellContextMenuEnabled.value) {
-      const result = await window.ztools.internal.registerShellContextMenu()
-      if (!result.success) {
-        shellContextMenuEnabled.value = false
-        error(result.error || '注册失败')
-      }
-    } else {
-      await window.ztools.internal.unregisterShellContextMenu()
-    }
-  } catch (err) {
-    console.error('更新资源管理器右键菜单失败:', err)
-    shellContextMenuEnabled.value = !shellContextMenuEnabled.value
-  }
-}
-
-// 加载资源管理器右键菜单状态
-async function loadShellContextMenuStatus(): Promise<void> {
-  try {
-    const result = await window.ztools.internal.getShellContextMenuStatus()
-    shellContextMenuEnabled.value = result.enabled
-  } catch {
-    // ignore
-  }
-}
-
 // 添加屏蔽应用（获取当前窗口）
 async function handleAddBlockedApp(): Promise<void> {
   try {
@@ -1590,7 +1558,6 @@ async function initializeSettings(): Promise<void> {
 onMounted(() => {
   document.addEventListener('click', handleQuickActionsClickOutside)
   void initializeSettings()
-  void loadShellContextMenuStatus()
 })
 
 onUnmounted(() => {
@@ -2472,24 +2439,6 @@ onUnmounted(() => {
               </button>
             </span>
           </div>
-        </div>
-      </div>
-      <div v-if="platform === 'win32'" class="setting-item">
-        <div class="setting-label">
-          <span>资源管理器右键菜单</span>
-          <span class="setting-desc"
-            >在 Windows 资源管理器右键菜单中添加「固定到超级面板」选项</span
-          >
-        </div>
-        <div class="setting-control">
-          <label class="toggle">
-            <input
-              v-model="shellContextMenuEnabled"
-              type="checkbox"
-              @change="handleShellContextMenuChange"
-            />
-            <span class="toggle-slider"></span>
-          </label>
         </div>
       </div>
     </div>

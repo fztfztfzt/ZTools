@@ -29,7 +29,6 @@ import databaseAPI from '../shared/database'
 import { analyzeImage } from '../shared/imageAnalysis'
 import updaterAPI from '../updater.js'
 import notificationsAPI from '../renderer/notifications.js'
-import shellContextMenu from '../../core/shellContextMenu.js'
 import {
   COMMAND_ALIASES_KEY,
   normalizeCommandAliases,
@@ -1291,28 +1290,6 @@ export class InternalPluginAPI extends MainWindowClient {
     this.handleInternal('internal:get-translation-status', async (event) => {
       this.requireApi(event, 'internal:get-translation-status')
       return translationManager.getStatus()
-    })
-
-    // ==================== 资源管理器右键菜单 API ====================
-    ipcMain.handle('internal:get-shell-context-menu-status', async (event) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:get-shell-context-menu-status')
-      }
-      return { enabled: shellContextMenu.isRegistered() }
-    })
-
-    ipcMain.handle('internal:register-shell-context-menu', async (event) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:register-shell-context-menu')
-      }
-      return shellContextMenu.register()
-    })
-
-    ipcMain.handle('internal:unregister-shell-context-menu', async (event) => {
-      if (!requireInternalPlugin(this.pluginManager, event)) {
-        throw new PermissionDeniedError('internal:unregister-shell-context-menu')
-      }
-      return shellContextMenu.unregister()
     })
 
     // ==================== 图片分析 API ====================
