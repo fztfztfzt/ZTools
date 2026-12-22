@@ -1,3 +1,4 @@
+import { MainWindowClient, type MainWindowSource } from '../../common/mainWindowClient'
 import { ipcMain, screen, desktopCapturer, BrowserWindow } from 'electron'
 import { screenCapture } from '../../core/screenCapture.js'
 import { ColorPicker } from '../../core/native/index.js'
@@ -17,16 +18,23 @@ function hexToRgb(hex: string): string {
 /**
  * 屏幕和坐标相关API - 插件专用
  */
-export class PluginScreenAPI {
-  private mainWindow: BrowserWindow | null = null
-
-  public init(mainWindow: BrowserWindow): void {
+export class PluginScreenAPI extends MainWindowClient {
+  /**
+   * 绑定主窗口来源，初始化本模块的宿主服务。
+   * @param mainWindow 主窗口实例或当前宿主提供器。
+   * @returns 无返回值。
+   */
+  public init(mainWindow: MainWindowSource): void {
     this.mainWindow = mainWindow
     this.setupIPC()
   }
 
+  /**
+   * 注册插件的屏幕查询、坐标转换和截屏接口。
+   * @returns 无返回值。
+   */
   private setupIPC(): void {
-    // 屏幕截图
+    // 截图请求统一负责隐藏主窗口，并保持隐藏状态。
     ipcMain.handle('screen-capture', () => screenCapture(this.mainWindow || undefined))
 
     // 获取主显示器信息
@@ -55,8 +63,8 @@ export class PluginScreenAPI {
 
     // DIP 坐标转屏幕物理坐标
     ipcMain.on('dip-to-screen-point', (event, point: Electron.Point) => {
-      const p = screen.dipToScreenPoint(point)
-      event.returnValue = p
+      // macOS 等未提供转换方法的平台保留调用方的坐标。
+      event.returnValue = screen.dipToScreenPoint?.(point) ?? point
     })
 
     // DIP 区域转屏幕物理区域
@@ -81,8 +89,8 @@ export class PluginScreenAPI {
 
     // 屏幕物理坐标转 DIP 坐标
     ipcMain.on('screen-to-dip-point', (event, point: Electron.Point) => {
-      const p = screen.screenToDipPoint(point)
-      event.returnValue = p
+      // 与反向转换保持一致，缺少原生方法时仍须同步回复。
+      event.returnValue = screen.screenToDipPoint?.(point) ?? point
     })
 
     // 获取桌面捕获源

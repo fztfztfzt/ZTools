@@ -22,19 +22,28 @@ import {
   type SearchWallpaperConfig
 } from '@shared/searchWallpaper'
 
-const { success, error, info, confirm } = useToast()
+import {
+  DEFAULT_MAIN_WINDOW_SLEEP_SECONDS,
+  normalizeMainWindowSleepSeconds
+} from '@shared/mainWindowSleep'
+import {
+  MAX_PLUGIN_CLOSE_DELAY_MS,
+  normalizePluginCloseDelay,
+  PLUGIN_CLOSE_DELAY_UNIT_MS
+} from '@shared/pluginCloseDelay'
+import {
+  getDefaultWindowBackground,
+  normalizeWindowBackground,
+  type WindowBackground
+} from '@shared/windowBackground'
+
+const { success, error, info } = useToast()
 
 // Dropdown 选项数据
 const themeOptions = [
   { label: '跟随系统', value: 'system' },
   { label: '明亮', value: 'light' },
   { label: '暗黑', value: 'dark' }
-]
-
-const windowMaterialOptions = [
-  { label: 'Mica（云母）', value: 'mica' },
-  { label: 'Acrylic（亚克力）', value: 'acrylic' },
-  { label: '无', value: 'none' }
 ]
 
 const autoPasteOptions = [
@@ -248,20 +257,6 @@ const superPanelTriggerMode = computed({
   }
 })
 
-function normalizePluginNameList(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return []
-  }
-
-  return Array.from(
-    new Set(
-      value
-        .map((name) => (typeof name === 'string' ? name.trim() : ''))
-        .filter((name) => name.length > 0)
-    )
-  )
-}
-
 // 实际快捷键字符串
 const hotkey = ref('')
 
@@ -270,6 +265,56 @@ const opacity = ref(1)
 
 // 主窗口紧凑顶部栏设置
 const compactMainWindowHeader = ref(false)
+const mainWindowSleepEnabled = ref(false)
+const mainWindowSleepSeconds = ref(DEFAULT_MAIN_WINDOW_SLEEP_SECONDS)
+const pluginCloseDelay = ref(normalizePluginCloseDelay(undefined))
+const pluginCloseDelayMax = computed(() =>
+  Math.floor(MAX_PLUGIN_CLOSE_DELAY_MS / PLUGIN_CLOSE_DELAY_UNIT_MS[pluginCloseDelay.value.unit])
+)
+
+/**
+ * 校验并保存用户提交的回收延时。
+ * @param event 数值输入框的变更事件。
+ * @returns 保存完成后结束的 Promise。
+ */
+async function changeMainWindowSleepSeconds(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  // 保留上一次有效值，避免空输入、零或小数触发立即销毁。
+  if (!input.validity.valid || !Number.isSafeInteger(input.valueAsNumber)) {
+    input.value = String(mainWindowSleepSeconds.value)
+    error('请输入大于 0 的整数秒数')
+    return
+  }
+  mainWindowSleepSeconds.value = input.valueAsNumber
+  await saveSettings()
+}
+
+/**
+ * 保存输入的插件关闭时长，输入无效时恢复上次保存的数值。
+ * @param event 数值输入框提交的变更事件。
+ * @returns 保存完成后结束的 Promise。
+ */
+async function changePluginCloseDelayValue(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  // 使用同一时长上限，避免数值在主进程中被转换为无效定时器。
+  if (!input.validity.valid || !Number.isSafeInteger(input.valueAsNumber)) {
+    input.value = String(pluginCloseDelay.value.value)
+    error(`请输入 0 到 ${pluginCloseDelayMax.value} 之间的整数`)
+    return
+  }
+  pluginCloseDelay.value.value = input.valueAsNumber
+  await saveSettings()
+}
+
+/**
+ * 切换时长单位，并约束数值在该单位允许的范围内。
+ * @returns 保存完成后结束的 Promise。
+ */
+async function changePluginCloseDelayUnit(): Promise<void> {
+  // 更长的单位可能使当前数值超过可调度的最大时长。
+  pluginCloseDelay.value.value = Math.min(pluginCloseDelay.value.value, pluginCloseDelayMax.value)
+  await saveSettings()
+}
 
 // 插件默认高度设置
 const windowDefaultHeight = ref(541)
@@ -289,22 +334,19 @@ const devToolsMode = ref<'right' | 'bottom' | 'undocked' | 'detach'>('detach')
 
 // 关闭 GPU 加速（兜底方案，修改后需重启生效）
 const disableGpuAcceleration = ref(false)
-
-// 用户自定义内部 API 授权插件名
-const customInternalApiPluginNameInput = ref('')
-const customInternalApiPluginNames = ref<string[]>([])
+const savingGpuAcceleration = ref(false)
 
 // 代理设置
 const proxyEnabled = ref(false)
 const proxyUrl = ref('')
 
-// 窗口材质设置
-const windowMaterial = ref<'mica' | 'acrylic' | 'none'>('none')
-
-// 亚克力材质背景色透明度
-const acrylicLightOpacity = ref(78) // 明亮模式默认 78%
-const acrylicDarkOpacity = ref(50) // 暗黑模式默认 50%
-
+let windowBackgroundDefaults = getDefaultWindowBackground(platform.value)
+const windowBackground = ref({ ...windowBackgroundDefaults })
+const windowBackgroundOptions = [
+  { mode: 'light', label: '明亮模式窗口背景色' },
+  { mode: 'dark', label: '暗黑模式窗口背景色' }
+] as const
+let previewedWindowBackgroundMode: keyof WindowBackground | null = null
 // 主搜索窗口壁纸保存宿主管理的本地副本，用户原始文件保持不变
 const searchWallpaper = ref<SearchWallpaperConfig | null>(null)
 const searchWallpaperPreviewFailed = ref(false)
@@ -1081,6 +1123,68 @@ async function handleCustomColorChange(event: Event): Promise<void> {
   }
 }
 
+/**
+ * 读取指定主题的背景 Alpha 字节，供透明度控件使用。
+ * @param mode 正在编辑的主题
+ * @returns 0 至 255 的不透明度字节
+ */
+function getWindowBackgroundAlpha(mode: keyof WindowBackground): number {
+  return Number.parseInt(windowBackground.value[mode].slice(7), 16)
+}
+
+/**
+ * 组合色盘和不透明度滑块的 RGBA 色值，并实时预览。
+ * @param mode 正在编辑的主题
+ * @param event RGB 色盘或不透明度滑块的输入事件
+ * @returns 无返回值
+ */
+function updateWindowBackground(mode: keyof WindowBackground, event: Event): void {
+  const field = event.target as HTMLInputElement
+  const current = windowBackground.value[mode]
+
+  // 修改一个通道时沿用同一主题的其余通道。
+  windowBackground.value[mode] =
+    field.type === 'color'
+      ? field.value + current.slice(7)
+      : current.slice(0, 7) + field.valueAsNumber.toString(16).padStart(2, '0')
+
+  // 输入事件只更新窗口，等控件确认后再保存设备配置。
+  previewedWindowBackgroundMode = mode
+  void window.ztools.internal
+    .updateWindowBackground(mode, windowBackground.value[mode], true)
+    .catch((error) => console.error('预览窗口背景色失败:', error))
+}
+
+/**
+ * 保存指定主题的窗口背景色和不透明度。
+ * @param mode 已确认编辑的主题
+ * @param color 要保存的颜色，传入 null 可恢复宿主默认色
+ * @returns 设置保存完成后结束的 Promise
+ */
+async function saveWindowBackground(
+  mode: keyof WindowBackground,
+  color: string | null = windowBackground.value[mode]
+): Promise<void> {
+  // 结束此次预览，后续输入可以开始新的预览。
+  previewedWindowBackgroundMode = null
+  try {
+    await window.ztools.internal.updateWindowBackground(mode, color, false)
+  } catch (error) {
+    console.error('保存窗口背景色失败:', error)
+  }
+}
+
+/**
+ * 恢复指定主题的默认窗口背景色和不透明度。
+ * @param mode 要重置的主题
+ * @returns 设置保存完成后结束的 Promise
+ */
+async function resetWindowBackground(mode: keyof WindowBackground): Promise<void> {
+  // 移除这一项的覆盖值，恢复宿主材质的默认叠色。
+  windowBackground.value[mode] = windowBackgroundDefaults[mode]
+  await saveWindowBackground(mode, null)
+}
+
 // 处理托盘图标显示变化
 async function handleTrayIconChange(): Promise<void> {
   try {
@@ -1114,47 +1218,6 @@ async function handleFloatingBallLetterChange(): Promise<void> {
     console.log('悬浮球文字已更新:', letter)
   } catch (err) {
     console.error('更新悬浮球文字失败:', err)
-  }
-}
-
-// 处理窗口材质变化
-async function handleWindowMaterialChange(): Promise<void> {
-  try {
-    await saveSettings()
-    // 调用主进程更新材质（会广播到主渲染进程）
-    await window.ztools.internal.setWindowMaterial(windowMaterial.value)
-    // 设置插件自己也需要更新 data-material 属性
-    document.documentElement.setAttribute('data-material', windowMaterial.value)
-  } catch (error) {
-    console.error('更新窗口材质失败:', error)
-  }
-}
-
-// 处理亚克力明亮模式透明度变化
-async function handleAcrylicLightOpacityChange(): Promise<void> {
-  try {
-    await saveSettings()
-    // 通知主渲染进程更新（主渲染进程会应用 CSS 叠加效果）
-    await window.ztools.internal.updateAcrylicOpacity(
-      acrylicLightOpacity.value,
-      acrylicDarkOpacity.value
-    )
-  } catch (error) {
-    console.error('更新亚克力明亮模式透明度失败:', error)
-  }
-}
-
-// 处理亚克力暗黑模式透明度变化
-async function handleAcrylicDarkOpacityChange(): Promise<void> {
-  try {
-    await saveSettings()
-    // 通知主渲染进程更新（主渲染进程会应用 CSS 叠加效果）
-    await window.ztools.internal.updateAcrylicOpacity(
-      acrylicLightOpacity.value,
-      acrylicDarkOpacity.value
-    )
-  } catch (error) {
-    console.error('更新亚克力暗黑模式透明度失败:', error)
   }
 }
 
@@ -1252,14 +1315,28 @@ async function handleDevToolsModeChange(): Promise<void> {
   }
 }
 
-// 处理关闭 GPU 加速开关变化
+/**
+ * 单独保存 GPU 启动策略，确认成功后提示重启。
+ * @returns 设置写入或界面状态恢复后结束的 Promise。
+ */
 async function handleDisableGpuAccelerationChange(): Promise<void> {
+  const disabled = disableGpuAcceleration.value
+  savingGpuAcceleration.value = true
   try {
-    await saveSettings()
+    // 合并设备设置，只更新 GPU 字段，保留其他页面写入的配置。
+    const settings = await window.ztools.internal.dbGet('settings-general')
+    const result = await window.ztools.internal.dbPut('settings-general', {
+      ...settings,
+      disableGpuAcceleration: disabled
+    })
+    if (!result?.ok) throw new Error(result?.message || result?.error || 'GPU 设置写入失败')
     info('设置已保存，重启应用后生效')
-    console.log('关闭 GPU 加速设置已更新:', disableGpuAcceleration.value)
   } catch (err) {
-    console.error('保存关闭 GPU 加速设置失败:', err)
+    disableGpuAcceleration.value = !disabled
+    console.error('保存 GPU 加速设置失败:', err)
+    error('保存 GPU 加速设置失败')
+  } finally {
+    savingGpuAcceleration.value = false
   }
 }
 
@@ -1300,47 +1377,7 @@ async function handleProxyUrlChange(): Promise<void> {
     info('代理地址已更新')
   } catch (err: any) {
     console.error('更新代理地址失败:', err)
-    error(`更新代理地址失败: ${err.message || '未知错误'}`)
-  }
-}
-
-async function handleAddCustomInternalApiPluginName(): Promise<void> {
-  const pluginName = customInternalApiPluginNameInput.value.trim()
-  if (!pluginName) {
-    error('请输入插件名称')
-    return
-  }
-
-  if (customInternalApiPluginNames.value.includes(pluginName)) {
-    info('该插件已在授权列表中')
-    return
-  }
-
-  const confirmed = await confirm({
-    title: '授权内部 API 风险提示',
-    message: `即将允许插件 "${pluginName}" 调用内部 API。\n\n内部 API 可以读写 ZTools 设置、管理插件、注册快捷键、访问窗口信息并执行其他高权限操作。请仅授权你完全信任的插件；恶意插件可能造成隐私泄露、数据损坏或执行非预期操作。`,
-    type: 'danger',
-    confirmText: '已知风险，继续授权',
-    cancelText: '取消'
-  })
-  if (!confirmed) {
-    return
-  }
-
-  customInternalApiPluginNames.value = [...customInternalApiPluginNames.value, pluginName]
-  customInternalApiPluginNameInput.value = ''
-  await saveSettings()
-  success('内部 API 授权已添加')
-}
-
-async function handleRemoveCustomInternalApiPluginName(index: number): Promise<void> {
-  try {
-    customInternalApiPluginNames.value.splice(index, 1)
-    await saveSettings()
-    success('内部 API 授权已删除')
-  } catch (err) {
-    console.error('删除内部 API 授权失败:', err)
-    error('删除内部 API 授权失败')
+    error(`更新代理地址失败: ${err?.message || '未知错误'}`)
   }
 }
 
@@ -1356,7 +1393,10 @@ function isValidProxyUrl(url: string): boolean {
 
 // ==================== 自定义颜色相关辅助函数 ====================
 
-// 获取平台信息（用于快捷键文案）
+/**
+ * 加载当前操作系统，用于显示平台专属设置。
+ * @returns 平台信息加载完成后结束的 Promise。
+ */
 async function getPlatformInfo(): Promise<void> {
   try {
     const pf = await window.ztools.internal.getPlatform()
@@ -1380,8 +1420,20 @@ async function loadSettings(): Promise<void> {
     const data = await window.ztools.internal.dbGet('settings-general')
     console.log('加载到的设置:', data)
 
+    // 未设置的颜色随当前窗口材质使用默认值，已有颜色继续读原来的设备字段。
+    const material =
+      platform.value === 'win32' ? await window.ztools.internal.getWindowMaterial() : 'none'
+    windowBackgroundDefaults = getDefaultWindowBackground(platform.value, material)
+    windowBackground.value = {
+      ...windowBackgroundDefaults,
+      ...normalizeWindowBackground(data?.macWindowBackground)
+    }
+
     if (data) {
       opacity.value = data.opacity ?? 1
+      mainWindowSleepEnabled.value = data.mainWindowSleepEnabled === true
+      mainWindowSleepSeconds.value = normalizeMainWindowSleepSeconds(data.mainWindowSleepSeconds)
+      pluginCloseDelay.value = normalizePluginCloseDelay(data.pluginCloseDelay)
       compactMainWindowHeader.value = data.compactMainWindowHeader === true
       windowDefaultHeight.value = data.windowDefaultHeight ?? 541
       hotkey.value = data.hotkey ?? defaultHotkey.value
@@ -1421,18 +1473,11 @@ async function loadSettings(): Promise<void> {
       wakeupBlacklist.value = data.wakeupBlacklist ?? []
       ignoreHotkeysOnFullscreen.value = data.ignoreHotkeysOnFullscreen ?? false
       superPanelTranslateEnabled.value = data.superPanelTranslateEnabled ?? false
-      // 窗口材质由主进程启动时保证一定有值，无需兜底
-      windowMaterial.value = data.windowMaterial
-      acrylicLightOpacity.value = data.acrylicLightOpacity ?? 78
-      acrylicDarkOpacity.value = data.acrylicDarkOpacity ?? 50
       searchWallpaper.value = normalizeSearchWallpaperConfig(data.searchWallpaper)
       // 开发者工具位置
       devToolsMode.value = data.devToolsMode ?? 'detach'
       // GPU 加速控制
-      disableGpuAcceleration.value = data.disableGpuAcceleration ?? false
-      customInternalApiPluginNames.value = normalizePluginNameList(
-        data.customInternalApiPluginNames
-      )
+      disableGpuAcceleration.value = data.disableGpuAcceleration === true
 
       // 代理配置
       proxyEnabled.value = data.proxyEnabled ?? false
@@ -1458,9 +1503,6 @@ async function loadSettings(): Promise<void> {
     const currentShortcut = await window.ztools.internal.getCurrentShortcut()
     hotkey.value = currentShortcut || defaultHotkey.value
 
-    // 应用透明度设置
-    await window.ztools.internal.setWindowOpacity(opacity.value)
-
     // 获取开机启动状态
     launchAtLogin.value = await window.ztools.internal.getLaunchAtLogin()
   } catch (error) {
@@ -1484,6 +1526,9 @@ async function saveSettings(): Promise<void> {
       ...existing,
       opacity: opacity.value,
       compactMainWindowHeader: compactMainWindowHeader.value,
+      mainWindowSleepEnabled: mainWindowSleepEnabled.value,
+      mainWindowSleepSeconds: mainWindowSleepSeconds.value,
+      pluginCloseDelay: { ...pluginCloseDelay.value },
       windowDefaultHeight: windowDefaultHeight.value,
       hotkey: hotkey.value,
       placeholder: placeholder.value,
@@ -1516,14 +1561,9 @@ async function saveSettings(): Promise<void> {
       primaryColor: primaryColor.value,
       customColor: customColor.value,
       showTrayIcon: showTrayIcon.value,
-      windowMaterial: windowMaterial.value,
-      acrylicLightOpacity: acrylicLightOpacity.value,
-      acrylicDarkOpacity: acrylicDarkOpacity.value,
       // 数据库 IPC 同样只接收可结构化克隆的普通壁纸对象。
       searchWallpaper: normalizeSearchWallpaperConfig(searchWallpaper.value),
       devToolsMode: devToolsMode.value,
-      disableGpuAcceleration: disableGpuAcceleration.value,
-      customInternalApiPluginNames: [...customInternalApiPluginNames.value],
       proxyEnabled: proxyEnabled.value,
       proxyUrl: proxyUrl.value,
       autoCheckUpdate: autoCheckUpdate.value,
@@ -1555,6 +1595,13 @@ onMounted(() => {
 
 onUnmounted(() => {
   document.removeEventListener('click', handleQuickActionsClickOutside)
+
+  // 离开设置时取消尚未确认的窗口预览。
+  if (previewedWindowBackgroundMode) {
+    void window.ztools.internal
+      .updateWindowBackground(previewedWindowBackgroundMode, null, true)
+      .catch((error) => console.error('取消窗口背景色预览失败:', error))
+  }
 })
 </script>
 
@@ -1748,7 +1795,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="setting-item">
+      <div v-if="platform !== 'linux'" class="setting-item window-opacity-setting">
         <div class="setting-label">
           <span>窗口不透明度</span>
           <span class="setting-desc">调整窗口的透明度</span>
@@ -1765,53 +1812,53 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div v-if="platform === 'win32'" class="setting-item">
-        <div class="setting-label">
-          <span>窗口材质</span>
-          <span class="setting-desc">选择窗口背景材质效果（需要 Windows 11）</span>
+      <template v-if="platform === 'darwin' || platform === 'win32' || platform === 'linux'">
+        <div v-for="{ mode, label } in windowBackgroundOptions" :key="mode" class="setting-item">
+          <label class="setting-label" :for="`window-background-${mode}`">
+            <span>{{ label }}</span>
+          </label>
+          <div class="setting-control window-background-color-control">
+            <span aria-hidden="true">{{ windowBackground[mode] }}</span>
+            <input
+              :id="`window-background-${mode}`"
+              :value="windowBackground[mode].slice(0, 7)"
+              :style="{ '--window-background-alpha': getWindowBackgroundAlpha(mode) / 255 }"
+              type="color"
+              @input="updateWindowBackground(mode, $event)"
+              @change="saveWindowBackground(mode)"
+            />
+            <label class="window-background-opacity">
+              <span>不透明度</span>
+              <input
+                :id="`window-background-${mode}-alpha`"
+                :value="getWindowBackgroundAlpha(mode)"
+                :aria-label="`${label}不透明度`"
+                type="range"
+                :min="platform === 'linux' ? 77 : 0"
+                max="255"
+                @input="updateWindowBackground(mode, $event)"
+                @change="saveWindowBackground(mode)"
+              />
+              <span aria-hidden="true">
+                {{ Math.round(getWindowBackgroundAlpha(mode) / 2.55) }}%
+              </span>
+            </label>
+            <button
+              type="button"
+              class="icon-btn window-background-reset"
+              title="恢复默认背景色"
+              :aria-label="`恢复${label}默认值`"
+              @click="resetWindowBackground(mode)"
+            >
+              <span class="i-z-reset font-size-20px" aria-hidden="true" />
+            </button>
+          </div>
         </div>
-        <div class="setting-control">
-          <Dropdown
-            v-model="windowMaterial"
-            :options="windowMaterialOptions"
-            @change="handleWindowMaterialChange"
-          />
-        </div>
-      </div>
+      </template>
 
-      <div v-if="platform === 'win32' && windowMaterial === 'acrylic'" class="setting-item">
-        <div class="setting-label">
-          <span>明亮模式背景色透明度</span>
-          <span class="setting-desc">调整亚克力材质在明亮模式下的白色背景叠加透明度</span>
-        </div>
-        <div class="setting-control opacity-control">
-          <Slider
-            v-model="acrylicLightOpacity"
-            :min="0"
-            :max="100"
-            :step="1"
-            :formatter="(value) => `${value}%`"
-            @change="handleAcrylicLightOpacityChange"
-          />
-        </div>
-      </div>
-
-      <div v-if="platform === 'win32' && windowMaterial === 'acrylic'" class="setting-item">
-        <div class="setting-label">
-          <span>暗黑模式背景色透明度</span>
-          <span class="setting-desc">调整亚克力材质在暗黑模式下的黑色背景叠加透明度</span>
-        </div>
-        <div class="setting-control opacity-control">
-          <Slider
-            v-model="acrylicDarkOpacity"
-            :min="0"
-            :max="100"
-            :step="1"
-            :formatter="(value) => `${value}%`"
-            @change="handleAcrylicDarkOpacityChange"
-          />
-        </div>
-      </div>
+      <p v-if="platform === 'linux'" class="setting-desc linux-blur-hint">
+        降低不透明度会为窗口加上毛玻璃模糊（X11 桌面），拖动时背景会跟着窗口移动。
+      </p>
 
       <div class="setting-item wallpaper-setting-item">
         <div class="setting-label">
@@ -1940,21 +1987,7 @@ onUnmounted(() => {
             title="重置"
             @click="handleResetPlaceholder"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="1 0 18 18"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                d="M14.5 9C14.5 11.4853 12.4853 13.5 10 13.5C7.51472 13.5 5.5 11.4853 5.5 9C5.5 6.51472 7.51472 4.5 10 4.5C11.6569 4.5 13.0943 5.41421 13.8536 6.75M14 4V7H11"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <div class="i-z-refresh font-size-20px" />
           </button>
         </div>
       </div>
@@ -1979,21 +2012,7 @@ onUnmounted(() => {
             title="重置"
             @click="handleResetAvatar"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="1 0 18 18"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                d="M14.5 9C14.5 11.4853 12.4853 13.5 10 13.5C7.51472 13.5 5.5 11.4853 5.5 9C5.5 6.51472 7.51472 4.5 10 4.5C11.6569 4.5 13.0943 5.41421 13.8536 6.75M14 4V7H11"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <div class="i-z-refresh font-size-20px" />
           </button>
         </div>
       </div>
@@ -2145,20 +2164,7 @@ onUnmounted(() => {
               title="清除"
               @click="handleClearTabTarget"
             >
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 20 20"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-              >
-                <path
-                  d="M6 6L14 14M14 6L6 14"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                />
-              </svg>
+              <div class="i-z-close font-size-20px" />
             </button>
           </div>
           <div class="hotkey-presets">
@@ -2189,6 +2195,43 @@ onUnmounted(() => {
             :options="autoPasteOptions"
             @change="handleAutoPasteChange"
           />
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-label">
+          <span>隐藏主窗口后节省模式</span>
+          <span class="setting-desc">
+            搜索窗口和超级面板各自隐藏达到设定时间后释放内存，下次唤醒时重新加载。搜索窗口会等待其中的插件退出。
+          </span>
+        </div>
+        <div class="setting-control">
+          <label class="toggle">
+            <input
+              v-model="mainWindowSleepEnabled"
+              type="checkbox"
+              aria-label="隐藏主窗口后节省模式"
+              @change="saveSettings"
+            />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div v-if="mainWindowSleepEnabled" class="setting-item">
+        <div class="setting-label"><span>隐藏后等待时间</span></div>
+        <div class="setting-control">
+          <input
+            :value="mainWindowSleepSeconds"
+            type="number"
+            class="input"
+            min="1"
+            step="1"
+            required
+            aria-label="隐藏后等待时间"
+            style="width: 80px"
+            @change="changeMainWindowSleepSeconds"
+          />
+          <span>秒</span>
         </div>
       </div>
 
@@ -2240,6 +2283,37 @@ onUnmounted(() => {
 
       <div class="setting-item">
         <div class="setting-label">
+          <span>插件延时关闭时间</span>
+          <span class="setting-desc">
+            退出插件或隐藏主窗口后开始计时，继续使用时取消计时。设为 0 可停用。
+          </span>
+        </div>
+        <div class="setting-control plugin-close-delay-control">
+          <input
+            :value="pluginCloseDelay.value"
+            type="number"
+            class="input"
+            min="0"
+            :max="pluginCloseDelayMax"
+            step="1"
+            required
+            aria-label="插件延时关闭时间"
+            @change="changePluginCloseDelayValue"
+          />
+          <select
+            v-model="pluginCloseDelay.unit"
+            class="select"
+            aria-label="插件延时关闭单位"
+            @change="changePluginCloseDelayUnit"
+          >
+            <option value="seconds">秒</option>
+            <option value="minutes">分钟</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="setting-item">
+        <div class="setting-label">
           <span>窗口呼出位置</span>
           <span class="setting-desc">每次呼出主窗口时的定位策略</span>
         </div>
@@ -2273,21 +2347,7 @@ onUnmounted(() => {
             title="重置"
             @click="resetWindowDefaultHeight"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="1 0 18 18"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                d="M14.5 9C14.5 11.4853 12.4853 13.5 10 13.5C7.51472 13.5 5.5 11.4853 5.5 9C5.5 6.51472 7.51472 4.5 10 4.5C11.6569 4.5 13.0943 5.41421 13.8536 6.75M14 4V7H11"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <div class="i-z-refresh font-size-20px" />
           </button>
         </div>
       </div>
@@ -2314,21 +2374,7 @@ onUnmounted(() => {
             title="重置"
             @click="resetClipboardRetentionDays"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="1 0 18 18"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                d="M14.5 9C14.5 11.4853 12.4853 13.5 10 13.5C7.51472 13.5 5.5 11.4853 5.5 9C5.5 6.51472 7.51472 4.5 10 4.5C11.6569 4.5 13.0943 5.41421 13.8536 6.75M14 4V7H11"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+            <div class="i-z-refresh font-size-20px" />
           </button>
         </div>
       </div>
@@ -2512,20 +2558,7 @@ onUnmounted(() => {
             title="清除"
             @click="handleClearFloatingBallDoubleClick"
           >
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 20 20"
-              fill="none"
-              xmlns="http://www.w3.org/2000/svg"
-            >
-              <path
-                d="M6 6L14 14M14 6L6 14"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-              />
-            </svg>
+            <div class="i-z-close font-size-20px" />
           </button>
         </div>
       </div>
@@ -2585,52 +2618,16 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div class="setting-item internal-api-setting">
-        <div class="internal-api-content">
-          <div class="internal-api-header">
-            <div class="setting-label">
-              <span>内部 API 授权插件</span>
-              <span class="setting-desc">允许指定插件名称调用高权限内部 API</span>
-            </div>
-            <div class="setting-control internal-api-control">
-              <input
-                v-model="customInternalApiPluginNameInput"
-                type="text"
-                class="input internal-api-input"
-                placeholder="输入插件 name"
-                @keyup.enter="handleAddCustomInternalApiPluginName"
-              />
-              <button
-                class="btn btn-sm internal-api-add-btn"
-                @click="handleAddCustomInternalApiPluginName"
-              >
-                添加
-              </button>
-            </div>
-          </div>
-          <div v-if="customInternalApiPluginNames.length > 0" class="blocked-apps-tags">
-            <span
-              v-for="(pluginName, index) in customInternalApiPluginNames"
-              :key="pluginName"
-              class="blocked-app-tag"
-            >
-              {{ pluginName }}
-              <button
-                class="blocked-app-remove"
-                title="删除授权"
-                @click="handleRemoveCustomInternalApiPluginName(index)"
-              >
-                &times;
-              </button>
-            </span>
-          </div>
-        </div>
-      </div>
-
       <div class="setting-item">
         <div class="setting-label">
-          <span>关闭 GPU 加速</span>
-          <span class="setting-desc"
+          <span id="gpu-acceleration-label">{{
+            platform === 'win32' ? '完全禁用 GPU 加速' : '关闭 GPU 加速'
+          }}</span>
+          <span v-if="platform === 'win32'" class="setting-desc">
+            默认仅关闭 GPU 图层合成，保留 3D
+            等硬件加速。遇到渲染兼容性问题时可开启此项，修改后需重启。
+          </span>
+          <span v-else class="setting-desc"
             >禁用硬件加速渲染，可解决白屏、渲染异常等 GPU 兼容性问题，修改后需重启应用生效</span
           >
         </div>
@@ -2639,6 +2636,8 @@ onUnmounted(() => {
             <input
               v-model="disableGpuAcceleration"
               type="checkbox"
+              aria-labelledby="gpu-acceleration-label"
+              :disabled="savingGpuAcceleration"
               @change="handleDisableGpuAccelerationChange"
             />
             <span class="toggle-slider"></span>
@@ -2651,6 +2650,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* 原生亚克力不与整窗透明度混用；分离时按当前宿主的材质更新。 */
+:global(html[data-material='acrylic'] .window-opacity-setting) {
+  display: none;
+}
 .content-panel {
   height: 100%;
   overflow-y: auto;
@@ -2678,15 +2681,22 @@ onUnmounted(() => {
 
 /* 设置项 */
 .setting-item {
+  position: relative;
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding: 20px 0;
-  border-bottom: 1px solid var(--divider-color);
 }
 
-.setting-group .setting-item:last-child {
-  border-bottom: none;
+.setting-item:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  right: 30px;
+  bottom: 0;
+  left: 30px;
+  height: 1px;
+  background: linear-gradient(to right, transparent, var(--divider-color) 10% 90%, transparent);
+  pointer-events: none;
 }
 
 .setting-label {
@@ -2706,10 +2716,27 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 
+.linux-blur-hint {
+  margin: -4px 0 4px;
+  padding-inline-start: 2px;
+  line-height: 1.5;
+}
+
 .setting-control {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.plugin-close-delay-control {
+  flex-shrink: 0;
+  margin-inline-start: 12px;
+}
+
+.plugin-close-delay-control > .input,
+.plugin-close-delay-control > .select {
+  width: 90px;
+  min-width: 0;
 }
 
 .quick-actions-wrapper {
@@ -2820,6 +2847,47 @@ onUnmounted(() => {
 
 .wallpaper-setting-item {
   align-items: flex-start;
+}
+
+.window-background-color-control {
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.window-background-color-control input[type='color'] {
+  width: 40px;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--control-border);
+  border-radius: 5px;
+  background: var(--control-bg);
+  cursor: pointer;
+}
+
+.window-background-color-control input[type='color']::-webkit-color-swatch {
+  opacity: var(--window-background-alpha);
+}
+
+.window-background-opacity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.window-background-opacity input {
+  width: 86px;
+  accent-color: var(--primary-color);
+  cursor: pointer;
+}
+
+.window-background-opacity span:last-child {
+  min-width: 4ch;
+  text-align: right;
+}
+
+.window-background-reset:hover,
+.window-background-reset:focus-visible {
+  color: var(--primary-color);
 }
 
 .wallpaper-control {
@@ -3011,34 +3079,9 @@ onUnmounted(() => {
   gap: 8px;
 }
 
-.internal-api-content {
-  width: 100%;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
 .blocked-apps-header {
   display: flex;
   justify-content: space-between;
-}
-
-.internal-api-header {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.internal-api-input {
-  min-width: 180px;
-  width: 220px;
-}
-
-.internal-api-add-btn {
-  min-width: 56px;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .blocked-apps-tags {

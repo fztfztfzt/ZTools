@@ -2,13 +2,30 @@
 /// <reference types="@ztools-center/ztools-api-types" />
 
 import type { SearchWallpaperConfig } from '@shared/searchWallpaper'
+import type { WindowBackground } from '@shared/windowBackground'
+import type {
+  OfficialSyncPurchaseInput,
+  OfficialSyncSubscriptionResult
+} from '@shared/officialSyncSubscription'
+import type { ZCoinExchange } from '@shared/zCoin'
+import type { WeChatCashOrder, WeChatPaymentKind } from '@shared/wechatPayment'
+import type {
+  QuarkPromotion,
+  QuarkPromotionResult,
+  QuarkPromotionVerification,
+  QuarkPromotionVerificationInput
+} from '@shared/quarkPromotion'
+import type {
+  DeleteMarketInstallHistoryResult,
+  MarketInstallRecord,
+  MergeLocalMarketInstallResult
+} from '@shared/marketInstallHistory'
 import type {
   AiProviderInput,
   AiProviderMutationResult,
   AiProviderStore,
   OfficialAiProviderStatus,
   OfficialAiCreditAccount,
-  OfficialAiRechargeOrder,
   AiRemoteModel
 } from '@shared/aiProviderShared'
 
@@ -33,7 +50,9 @@ declare global {
     ztools: {
       // 获取拖放文件的路径（Electron webUtils）
       getPathForFile: (file: File) => string
+      onThemeChange: (callback: (theme: { windowMaterial: 'acrylic' | 'none' }) => void) => void
       hideMainWindow: (isRestorePreWindow?: boolean) => boolean | Promise<boolean>
+      showMainWindow: () => boolean
 
       internal: {
         // 数据库操作（主程序专用，直接操作 ZTOOLS 命名空间）
@@ -46,6 +65,7 @@ declare global {
             name: string
             path: string
             version: string
+            title?: string
             description?: string
             logo?: string
             features?: any[]
@@ -134,6 +154,12 @@ declare global {
         openApp: (appPath: string) => Promise<void>
 
         // 插件市场
+        getMarketInstallHistory: () => Promise<MarketInstallRecord[]>
+        deleteMarketInstallHistory: (
+          username: string,
+          names: string[]
+        ) => Promise<DeleteMarketInstallHistoryResult>
+        mergeLocalMarketInstallHistory: (username: string) => Promise<MergeLocalMarketInstallResult>
         fetchPluginMarket: () => Promise<{
           success: boolean
           data?: any
@@ -268,6 +294,10 @@ declare global {
         }>
 
         // 插件数据管理
+        getPluginReleaseHistory: (
+          pluginName: string,
+          offset?: number
+        ) => Promise<import('@shared/pluginReleaseHistory').PluginReleaseHistoryResult>
         getPluginReadme: (pluginPath: string) => Promise<{
           success: boolean
           content?: string
@@ -367,13 +397,16 @@ declare global {
 
         // 窗口和设置
         setWindowOpacity: (opacity: number) => Promise<void>
+        updateWindowBackground: (
+          mode: keyof WindowBackground,
+          color: string | null,
+          preview: boolean
+        ) => Promise<void>
         setWindowDefaultHeight: (height: number) => Promise<void>
         setCompactMainWindowHeader: (
           enabled: boolean
         ) => Promise<{ success: boolean; error?: string }>
-        setWindowMaterial: (material: 'mica' | 'acrylic' | 'none') => Promise<{ success: boolean }>
-        getWindowMaterial: () => Promise<'mica' | 'acrylic' | 'none'>
-        onUpdateWindowMaterial: (callback: (material: 'mica' | 'acrylic' | 'none') => void) => void
+        getWindowMaterial: () => Promise<'acrylic' | 'none'>
         updateAcrylicOpacity: (lightOpacity: number, darkOpacity: number) => Promise<void>
         updateSearchWallpaper: (
           wallpaper: SearchWallpaperConfig | null
@@ -466,6 +499,18 @@ declare global {
         updateCommandAliases: (
           aliases: Record<string, Array<{ alias: string; icon?: string }>>
         ) => Promise<{ success: boolean }>
+
+        // 定时任务
+        getScheduledTasks: () => Promise<import('@shared/scheduledTasks').ScheduledTaskView[]>
+        previewScheduledTask: (
+          schedule: import('@shared/scheduledTasks').ScheduledTaskSchedule
+        ) => Promise<{ times: number[]; error?: string }>
+        saveScheduledTask: (
+          draft: import('@shared/scheduledTasks').ScheduledTaskDraft
+        ) => Promise<{ success: boolean; error?: string }>
+        deleteScheduledTask: (id: string) => Promise<{ success: boolean }>
+        runScheduledTask: (id: string) => Promise<{ success: boolean; error?: string }>
+        onScheduledTasksChanged: (callback: () => void) => () => void
 
         // 本地启动管理
         localShortcuts: {
@@ -749,39 +794,69 @@ declare global {
           checkin?: import('@shared/aiProviderShared').OfficialAiCheckinStatus
           error?: string
         }>
-        syncCreateAIRechargeOrder: (amount: string) => Promise<{
+        syncCreateWeChatOrder: (
+          uid: string,
+          kind: WeChatPaymentKind,
+          amount: number,
+          requestKey: string
+        ) => Promise<{
           success: boolean
-          order?: OfficialAiRechargeOrder
+          data?: WeChatCashOrder
           error?: string
         }>
-        syncGetAIRechargeOrder: (orderId: string) => Promise<{
+        syncGetWeChatOrder: (
+          uid: string,
+          kind: WeChatPaymentKind,
+          id: string
+        ) => Promise<{
           success: boolean
-          order?: OfficialAiRechargeOrder
+          data?: WeChatCashOrder
           error?: string
         }>
-        syncOpenAIRechargeURL: (paymentUrl: string) => Promise<{
+        syncExchangeZCoins: (
+          uid: string,
+          amount: number,
+          requestKey: string
+        ) => Promise<{
           success: boolean
+          data?: ZCoinExchange
           error?: string
         }>
-        syncCloseAIRechargeWindow: () => Promise<{
+        syncGetZCoinExchange: (
+          uid: string,
+          id: string
+        ) => Promise<{
           success: boolean
+          data?: ZCoinExchange
           error?: string
         }>
+        syncGetOfficialSubscription: (uid: string) => Promise<OfficialSyncSubscriptionResult>
+        syncPurchaseOfficialSubscription: (
+          input: OfficialSyncPurchaseInput
+        ) => Promise<OfficialSyncSubscriptionResult>
         syncGetAccountProfile: () => Promise<{
           success: boolean
           profile?: {
             uid: string
             nickname?: string
             avatarUrl?: string
+            zCoinBalance?: number
+            linuxDoUsername?: string
           }
           error?: string
         }>
+        syncClaimQuarkPromotion: (uid: string) => Promise<QuarkPromotionResult<QuarkPromotion>>
+        syncVerifyQuarkPromotion: (
+          input: QuarkPromotionVerificationInput
+        ) => Promise<QuarkPromotionResult<QuarkPromotionVerification>>
         syncUploadAccountAvatar: (avatarPath: string) => Promise<{
           success: boolean
           profile?: {
             uid: string
             nickname?: string
             avatarUrl?: string
+            zCoinBalance?: number
+            linuxDoUsername?: string
           }
           error?: string
         }>
@@ -791,6 +866,8 @@ declare global {
             uid: string
             nickname?: string
             avatarUrl?: string
+            zCoinBalance?: number
+            linuxDoUsername?: string
           }
           error?: string
         }>
@@ -813,6 +890,9 @@ declare global {
           isNew?: boolean
           error?: string
         }>
+        syncLinuxDOAuth: (
+          request: import('@shared/linuxDOAuth').LinuxDOAuthRequest
+        ) => Promise<import('@shared/linuxDOAuth').LinuxDOAuthResponse>
         syncRetryNow: () => Promise<{
           success: boolean
           error?: string
@@ -834,6 +914,7 @@ declare global {
         onSyncStatusChanged?: (
           callback: (payload: {
             state?: string
+            marketInstallHistoryChanged?: boolean
             retryStatus?: any
             lastSyncTime?: number
             lastError?: string
@@ -922,6 +1003,7 @@ declare global {
           ) => Promise<{ success: boolean; data?: any; error?: string }>
           // 翻译引擎（内置 Bergamot）状态与总开关
           getTranslationStatus: () => Promise<{
+            enabled: boolean
             status: 'idle' | 'downloading' | 'initializing' | 'ready' | 'error'
             error?: string
           }>
@@ -970,6 +1052,7 @@ declare global {
         // 超级面板翻译
         updateSuperPanelTranslate: (enabled: boolean) => Promise<{ success: boolean }>
         getTranslationStatus: () => Promise<{
+          enabled: boolean
           status: 'idle' | 'downloading' | 'initializing' | 'ready' | 'error'
           error?: string
         }>
@@ -983,6 +1066,66 @@ declare global {
 
         // 通知主渲染进程禁用指令列表已更改
         notifyDisabledCommandsChanged: () => Promise<{ success: boolean }>
+
+        // 通知主渲染进程插件列表已更改（失效指令缓存并刷新已安装列表与搜索索引）
+        notifyPluginsChanged: () => Promise<{ success: boolean }>
+
+        // 采纳插件目录中已存在的实体并登记到已安装注册表（同名已注册时为 no-op）
+        adoptPluginEntity: (entityPath: string) => Promise<{
+          success: boolean
+          adopted?: boolean
+          plugin?: any
+          error?: string
+        }>
+
+        // 高级 API 权限管理：读取待审申请、授权名单、完全授权名单与可用通道清单
+        getInternalApiGrants: () => Promise<{
+          permissions: Record<string, string[]>
+          requests: Record<string, { apis: string[]; reason?: string; requestedAt: number }>
+          channels: string[]
+          fullAccessPluginNames?: string[]
+          trustedPluginNames?: string[]
+          disabledPluginNames?: string[]
+        }>
+        // 高级 API 权限管理：设置插件授权通道列表（空数组等价移除全部授权）
+        setPluginInternalApiGrants: (
+          pluginName: string,
+          apis: string[]
+        ) => Promise<{
+          success: boolean
+          permissions?: Record<string, string[]>
+          error?: string
+        }>
+        // 高级 API 权限管理：整体启停插件授权（停用仅挂起配置，不清除既有授权）
+        setPluginInternalApiDisabled: (
+          pluginName: string,
+          disabled: boolean
+        ) => Promise<{
+          success: boolean
+          disabledPluginNames?: string[]
+          error?: string
+        }>
+        // 高级 API 权限管理：设置插件完全授权状态（降级时按通道明细由调用方随后写入）
+        setPluginInternalApiFullAccess: (
+          pluginName: string,
+          fullAccess: boolean
+        ) => Promise<{
+          success: boolean
+          fullAccessPluginNames?: string[]
+          error?: string
+        }>
+        // 高级 API 权限管理：审批（通道数组）或驳回（null）插件申请
+        resolveInternalApiRequest: (
+          pluginName: string,
+          grantedApis: string[] | null
+        ) => Promise<{
+          success: boolean
+          permissions?: Record<string, string[]>
+          requests?: Record<string, { apis: string[]; reason?: string; requestedAt: number }>
+          error?: string
+        }>
+        // 监听授权数据变化（申请提交 / 审批 / 名单变更时触发）
+        onInternalApiPermissionsChanged: (callback: () => void) => void
 
         // 固定/取消固定指令到搜索窗口
         pinApp: (app: any) => Promise<void>

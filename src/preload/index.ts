@@ -1,6 +1,220 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { SearchWallpaperConfig } from '@shared/searchWallpaper'
 import type { AiRequestStatusChange } from '@shared/aiRequestStatus'
+import type { CommandServiceClient, PanelSearchSnapshot } from '@shared/commandService'
+import type { PluginMainWindowLaunchState } from '@shared/pluginLaunch'
+import type { WindowBackground } from '@shared/windowBackground'
+import type { WindowBlurPayload } from '@shared/windowBlur'
+
+/**
+ * 为宿主文档应用两种主题各自设定的 RGBA 背景色。
+ * @param background 主进程校验后的浅色和深色覆盖值
+ * @returns 无返回值
+ */
+function applyWindowBackground(background: Partial<WindowBackground>): void {
+  const { style } = document.documentElement
+  // 移除未配置的覆盖值，让窗口恢复当前材质的默认颜色。
+  for (const mode of ['light', 'dark'] as const) {
+    style.setProperty(`--window-background-${mode}`, background[mode] ?? '')
+  }
+}
+
+// 拖动跟随：约 30fps 的定位更新间隔（毫秒）。
+const BLUR_FOLLOW_INTERVAL_MS = 1000 / 30
+
+// 拖动跟随基准：最近一次快照应用时的窗口屏幕坐标与背景定位。
+let blurFollowBase: {
+  screenX: number
+  screenY: number
+  positionX: number
+  positionY: number
+} | null = null
+// 拖动跟随的 requestAnimationFrame 句柄。
+let blurFollowRaf = 0
+// 上次实际更新背景定位的时间戳，用于 30fps 节流。
+let blurFollowLastApplied = 0
+
+// 打开 IPC 通道，收到主进程下发的模糊快照后写入：Linux 透明窗口由此透出血模糊后的桌面。
+ipcRenderer.on('update-window-blur', (_event, payload: WindowBlurPayload | null, token: number) => {
+  const root = document.documentElement
+  if (!payload) {
+    stopBlurFollow()
+    root.removeAttribute('data-window-blur')
+    root.style.removeProperty('--window-blur-image')
+    root.style.removeProperty('--window-blur-size')
+    root.style.removeProperty('--window-blur-position')
+    root.style.removeProperty('--window-blur-bleed')
+    root.style.removeProperty('--window-blur-radius')
+    ipcRenderer.send('window-blur-applied', token)
+    return
+  }
+
+  // 先解码图片，确保窗口显示那一帧就带上模糊背景。
+  const image = new Image()
+  image.src = payload.image
+  const apply = (): void => {
+    root.style.setProperty('--window-blur-image', `url("${payload.image}")`)
+    root.style.setProperty(
+      '--window-blur-size',
+      `${payload.backgroundWidth}px ${payload.backgroundHeight}px`
+    )
+    root.style.setProperty(
+      '--window-blur-position',
+      `${payload.positionX}px ${payload.positionY}px`
+    )
+    root.style.setProperty('--window-blur-bleed', `${payload.bleed}px`)
+    root.style.setProperty('--window-blur-radius', `${payload.radius}px`)
+    root.setAttribute('data-window-blur', 'on')
+    // 以当前快照定位为基准，拖动时据此增量更新背景位置。
+    blurFollowBase = {
+      screenX: Math.round(window.screenX),
+      screenY: Math.round(window.screenY),
+      positionX: payload.positionX,
+      positionY: payload.positionY
+    }
+    startBlurFollow()
+    ipcRenderer.send('window-blur-applied', token)
+  }
+
+  // 解码失败也照常应用（图片本身可能仍可显示），避免主进程一直等待超时。
+  image.decode().then(apply, apply)
+})
+
+/**
+ * 停止拖动跟随循环，并清空基准位置。
+ * @returns 无返回值
+ */
+function stopBlurFollow(): void {
+  blurFollowBase = null
+  if (blurFollowRaf) {
+    cancelAnimationFrame(blurFollowRaf)
+    blurFollowRaf = 0
+  }
+}
+
+/**
+ * 拖动跟随帧循环：按约 30fps 读取窗口在屏幕上的位置，增量更新背景定位。
+ * 不重新截屏，仅靠 CSS 变量移动背景图片，因此拖动时零闪烁。
+ * @returns 无返回值
+ */
+function blurFollowTick(): void {
+  blurFollowRaf = 0
+  if (!blurFollowBase) return
+  const now = performance.now()
+  if (now - blurFollowLastApplied >= BLUR_FOLLOW_INTERVAL_MS) {
+    const dx = Math.round(window.screenX) - blurFollowBase.screenX
+    const dy = Math.round(window.screenY) - blurFollowBase.screenY
+    if (dx !== 0 || dy !== 0) {
+      document.documentElement.style.setProperty(
+        '--window-blur-position',
+        `${blurFollowBase.positionX - dx}px ${blurFollowBase.positionY - dy}px`
+      )
+      blurFollowLastApplied = now
+    }
+  }
+  blurFollowRaf = requestAnimationFrame(blurFollowTick)
+}
+
+/**
+ * 启动拖动跟随循环（已在运行时不重复启动）。
+ * @returns 无返回值
+ */
+function startBlurFollow(): void {
+  if (blurFollowRaf) return
+  blurFollowLastApplied = 0
+  blurFollowRaf = requestAnimationFrame(blurFollowTick)
+}
+
+// Linux 同样由宿主透明窗口承载明暗叠色，需要把叠色变量应用到页面根节点。
+if (
+  (process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux') &&
+  process.isMainFrame
+) {
+  window.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      // 先订阅实时更新，避免延迟返回的初始化配置覆盖刚保存的颜色。
+      let updated = false
+      ipcRenderer.on('update-window-background', (_event, background) => {
+        updated = true
+        applyWindowBackground(background)
+      })
+      void ipcRenderer
+        .invoke('get-window-background')
+        .then((background) => {
+          if (!updated) applyWindowBackground(background)
+        })
+        .catch((error) => console.error('读取窗口背景色失败:', error))
+    },
+    { once: true }
+  )
+}
+
+const commands: CommandServiceClient = {
+  /**
+   * 查询统一搜索结果。
+   * @param request 输入快照与版本
+   * @returns 搜索结果
+   */
+  query: (request) => ipcRenderer.invoke('commands:query', request),
+  /**
+   * 推进取消版本，立即丢弃旧动态请求。
+   * @param sessionId 会话身份
+   * @param requestId 当前版本
+   * @returns 无返回值
+   */
+  cancel: (sessionId, requestId) => ipcRenderer.send('commands:cancel', sessionId, requestId),
+  /**
+   * 释放已被展示层替换或丢弃的查询快照。
+   * @param sessionId 会话身份
+   * @param requestId 不再展示的查询身份
+   * @returns 无返回值
+   */
+  releaseSearch: (sessionId, requestId) =>
+    ipcRenderer.send('commands:release-search', sessionId, requestId),
+  /**
+   * 交由主进程校验并执行选择。
+   * @param request 结果身份或固定项
+   * @returns 执行结果
+   */
+  execute: (request) => ipcRenderer.invoke('commands:execute', request),
+  /**
+   * 获取主页显示状态。
+   * @returns 历史与固定快照
+   */
+  getHome: () => ipcRenderer.invoke('commands:home'),
+  /**
+   * 获取设置操作需要的指令目录。
+   * @returns 原始指令声明
+   */
+  getCatalog: () => ipcRenderer.invoke('commands:catalog'),
+  /**
+   * 更新推荐置顶状态。
+   * @param operation 置顶动作
+   * @returns 更新后的状态
+   */
+  recommendation: (operation) => ipcRenderer.invoke('commands:recommendation', operation),
+  /**
+   * 订阅按查询身份发布的单个动态分组增量。
+   * @param callback 展示更新回调
+   * @returns 解除订阅函数
+   */
+  onSearchUpdate: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, result): void => callback(result)
+    ipcRenderer.on('commands:search-update', handler)
+    return () => ipcRenderer.removeListener('commands:search-update', handler)
+  },
+  /**
+   * 订阅主进程状态失效通知。
+   * @param callback 刷新展示的回调
+   * @returns 解除订阅函数
+   */
+  onStateChanged: (callback) => {
+    const handler = (): void => callback()
+    ipcRenderer.on('commands:state-changed', handler)
+    return () => ipcRenderer.removeListener('commands:state-changed', handler)
+  }
+}
 
 export interface Command {
   name: string
@@ -40,6 +254,16 @@ export interface PluginMarketDownloadProgress {
 }
 
 const api = {
+  commands,
+  /**
+   * 提交超级面板项目操作。
+   * @param operation 基于身份的文件夹或排序动作
+   * @returns 更新列表与执行状态
+   */
+  mutateSuperPanelPinned: (
+    operation: import('@shared/commandService').PanelMutation
+  ): Promise<import('@shared/commandService').PanelMutationResult> =>
+    ipcRenderer.invoke('super-panel:mutate-pinned', operation),
   getApps: () => ipcRenderer.invoke('get-apps'),
   getSystemSettings: () => ipcRenderer.invoke('get-system-settings'),
   isWindows: () => ipcRenderer.invoke('is-windows'),
@@ -51,10 +275,12 @@ const api = {
     name?: string
     cmdType?: string
     confirmDialog?: any
-    launchSource?: 'search' | 'global-shortcut' | 'super-panel'
+    launchSource?: 'search' | 'global-shortcut' | 'super-panel' | 'scheduled-task'
   }) => ipcRenderer.invoke('launch', options),
   launchAsAdmin: (appPath: string, name?: string) =>
     ipcRenderer.invoke('launch-as-admin', appPath, name),
+  takeSleepingSearch: () => ipcRenderer.invoke('take-sleeping-search'),
+  mainSearchReady: () => ipcRenderer.send('main-search-ready'),
   hideWindow: () => ipcRenderer.send('hide-window'),
   resizeWindow: (height: number) => ipcRenderer.send('resize-window', height),
   updateLaunchContext: (context: {
@@ -141,8 +367,6 @@ const api = {
     ipcRenderer.invoke('unpin-app', appPath, featureCode, name),
   updatePinnedOrder: (newOrder: any[]) => ipcRenderer.invoke('update-pinned-order', newOrder),
   hidePlugin: () => ipcRenderer.send('hide-plugin'),
-  setAssemblyTarget: (token: string) => ipcRenderer.invoke('set-assembly-target', token),
-  endAssemblyPlugin: () => ipcRenderer.invoke('end-assembly-plugin'),
   onContextMenuCommand: (callback: (command: string) => void) => {
     const handler = (_event: any, command: string): void => callback(command)
     ipcRenderer.on('context-menu-command', handler)
@@ -150,6 +374,11 @@ const api = {
       ipcRenderer.removeListener('context-menu-command', handler)
     }
   },
+  /**
+   * 恢复搜索页输入，并按需在渲染帧之后通知 Windows 显示画面。
+   * @param callback 处理前台窗口上下文并恢复搜索布局和焦点。
+   * @returns 无返回值。
+   */
   onFocusSearch: (
     callback: (
       windowInfo?: {
@@ -165,9 +394,27 @@ const api = {
         className?: string
         hwnd?: number
       } | null
-    ) => void
+    ) => void | Promise<void>
   ) => {
-    ipcRenderer.on('focus-search', (_event, windowInfo) => callback(windowInfo))
+    /**
+     * 在输入恢复、尺寸请求和后续绘制之后回执本次唤出。
+     * @param _event IPC 通知事件。
+     * @param windowInfo 唤出前的活动窗口信息。
+     * @param revealRequest 需要等待画面时携带的唤出编号。
+     * @returns 处理完成后结束的 Promise。
+     */
+    ipcRenderer.on('focus-search', async (_event, windowInfo, revealRequest?: number) => {
+      const preparation = callback(windowInfo)
+      if (revealRequest === undefined) return
+      await preparation
+
+      // 给搜索结果和窗口尺寸留出两次绘制机会，避免单帧回执露出旧内容。
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => ipcRenderer.send('main-search-frame-ready', revealRequest))
+        })
+      })
+    })
   },
   onBackToSearch: (callback: () => void) => {
     ipcRenderer.on('back-to-search', callback)
@@ -175,7 +422,14 @@ const api = {
   onRedirectSearch: (callback: (data: { cmdName: string; payload?: any }) => void) => {
     ipcRenderer.on('redirect-search', (_event, data) => callback(data))
   },
-  onPluginOpened: (callback: (plugin: { name: string; logo: string; path: string }) => void) => {
+  onPluginOpened: (
+    callback: (plugin: {
+      name: string
+      logo: string
+      path: string
+      sourceType?: 'open_source' | 'closed_source'
+    }) => void
+  ) => {
     ipcRenderer.on('plugin-opened', (_event, plugin) => callback(plugin))
   },
   onPluginLoaded: (callback: (plugin: { name: string; path: string }) => void) => {
@@ -214,8 +468,14 @@ const api = {
   onCommandAliasesChanged: (callback: () => void) => {
     ipcRenderer.on('command-aliases-changed', callback)
   },
-  onShowPluginPlaceholder: (callback: () => void) => {
-    ipcRenderer.on('show-plugin-placeholder', callback)
+  /**
+   * 订阅主进程在唤起窗口前确定的插件启动状态。
+   * @param callback 接收进入行为和搜索词的宿主回调
+   * @returns 无返回值
+   */
+  onShowPluginPlaceholder: (callback: (state: PluginMainWindowLaunchState) => void) => {
+    // 只转交启动数据，避免将 Electron 事件对象暴露给渲染页面。
+    ipcRenderer.on('show-plugin-placeholder', (_event, state) => callback(state))
   },
   onShowSettings: (callback: () => void) => {
     ipcRenderer.on('show-settings', callback)
@@ -309,9 +569,6 @@ const api = {
     callback: (data: { primaryColor: string; customColor?: string }) => void
   ) => {
     ipcRenderer.on('update-primary-color', (_event, data) => callback(data))
-  },
-  onUpdateWindowMaterial: (callback: (material: 'mica' | 'none') => void) => {
-    ipcRenderer.on('update-window-material', (_event, material) => callback(material))
   },
   onUpdateAcrylicOpacity: (
     callback: (data: { lightOpacity: number; darkOpacity: number }) => void
@@ -470,23 +727,32 @@ const api = {
   // 获取拖放文件的路径（Electron webUtils）
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   // 超级面板相关
-  onSuperPanelSearch: (callback: (data: { text: string; clipboardContent?: any }) => void) => {
-    ipcRenderer.on('super-panel-search', (_event, data) => callback(data))
-  },
-  sendSuperPanelSearchResult: (data: { results: any[]; clipboardContent?: any }) => {
-    ipcRenderer.send('super-panel-search-result', data)
-  },
   onSuperPanelData: (
     callback: (data: {
       type: string
       commands?: any[]
       results?: any[]
+      snapshot?: PanelSearchSnapshot
       clipboardContent?: any
     }) => void
   ) => {
     ipcRenderer.on('super-panel-data', (_event, data) => callback(data))
   },
-  superPanelLaunch: (command: any) => ipcRenderer.invoke('super-panel:launch', command),
+  /**
+   * 执行面板当前展示项，查询快照独立于可持久化的指令数据。
+   * @param command 所选指令
+   * @param snapshot 所选项所属的展示快照
+   * @returns 启动结果
+   */
+  superPanelLaunch: (command: any, snapshot?: PanelSearchSnapshot) =>
+    ipcRenderer.invoke('super-panel:launch', command, snapshot),
+  /**
+   * 页面替换结果后释放不再展示的面板查询。
+   * @param snapshot 被替换的展示快照
+   * @returns 无返回值
+   */
+  superPanelReleaseSearch: (snapshot: PanelSearchSnapshot) =>
+    ipcRenderer.send('super-panel:release-search', snapshot),
   superPanelReady: () => ipcRenderer.send('super-panel:ready'),
   superPanelShowPinned: () => ipcRenderer.send('super-panel:show-pinned'),
   superPanelShowMainWindow: () => ipcRenderer.send('super-panel:show-main-window'),
@@ -509,11 +775,6 @@ const api = {
     ipcRenderer.invoke('super-panel:unpin-command', path, featureCode),
   pinToSuperPanel: (command: any) => ipcRenderer.invoke('super-panel:pin-command', command),
   getSuperPanelPinned: () => ipcRenderer.invoke('super-panel:get-pinned'),
-  onSuperPanelLaunch: (
-    callback: (data: { command: any; clipboardContent?: any; windowInfo?: any }) => void
-  ) => {
-    ipcRenderer.on('super-panel-launch', (_event, data) => callback(data))
-  },
   superPanelAddBlockedApp: () => ipcRenderer.invoke('super-panel:add-blocked-app'),
   // 超级面板窗口匹配
   superPanelGetFileLocationWindows: () =>
@@ -524,19 +785,13 @@ const api = {
     ipcRenderer.invoke('super-panel:set-file-location-address-bar', target, address),
   superPanelSearchWindowCommands: (windowInfo: SuperPanelWindowInfo) =>
     ipcRenderer.invoke('super-panel:search-window-commands', windowInfo),
-  onSuperPanelWindowCommandsData: (callback: (data: { results: any[] }) => void) => {
+  onSuperPanelWindowCommandsData: (
+    callback: (data: { results: any[]; snapshot?: PanelSearchSnapshot }) => void
+  ) => {
     ipcRenderer.on('super-panel-window-commands-data', (_event, data) => callback(data))
   },
   onSuperPanelTranslation: (callback: (data: { text: string; sourceText?: string }) => void) => {
     ipcRenderer.on('super-panel-translation', (_event, data) => callback(data))
-  },
-  onSuperPanelSearchWindowCommands: (
-    callback: (data: { requestId: number; windowInfo: SuperPanelWindowInfo }) => void
-  ) => {
-    ipcRenderer.on('super-panel-search-window-commands', (_event, data) => callback(data))
-  },
-  sendSuperPanelWindowCommandsResult: (data: { results: any[] }) => {
-    ipcRenderer.send('super-panel-window-commands-result', data)
   }
 }
 
@@ -586,6 +841,10 @@ declare global {
       }
     }
     ztools: {
+      commands: CommandServiceClient
+      mutateSuperPanelPinned: (
+        operation: import('@shared/commandService').PanelMutation
+      ) => Promise<import('@shared/commandService').PanelMutationResult>
       getApps: () => Promise<Command[]>
       getSystemSettings: () => Promise<any[]>
       isWindows: () => Promise<boolean>
@@ -597,8 +856,10 @@ declare global {
         name?: string
         cmdType?: string
         confirmDialog?: any
-        launchSource?: 'search' | 'global-shortcut' | 'super-panel'
+        launchSource?: 'search' | 'global-shortcut' | 'super-panel' | 'scheduled-task'
       }) => Promise<void>
+      takeSleepingSearch: () => Promise<import('@shared/mainWindowSleep').SleepingSearch | null>
+      mainSearchReady: () => void
       hideWindow: () => void
       resizeWindow: (height: number) => void
       onUpdateCompactMainWindowHeader: (callback: (enabled: boolean) => void) => () => void
@@ -609,7 +870,7 @@ declare global {
         pastedFiles: Array<{ path: string; name: string; isDirectory: boolean }> | null
         pastedText: string | null
       }) => void
-      getWindowMaterial: () => Promise<'mica' | 'acrylic' | 'none'>
+      getWindowMaterial: () => Promise<'acrylic' | 'none'>
       openExternal: (url: string) => Promise<void>
       copyToClipboard: (text: string) => Promise<void>
       openTerminal: (path: string) => Promise<void>
@@ -674,8 +935,6 @@ declare global {
       unpinApp: (appPath: string, featureCode?: string, name?: string) => Promise<void>
       updatePinnedOrder: (newOrder: any[]) => Promise<void>
       hidePlugin: () => void
-      setAssemblyTarget: (token: string) => Promise<boolean>
-      endAssemblyPlugin: () => Promise<string | null>
       onContextMenuCommand: (callback: (command: string) => void) => () => void
       onFocusSearch: (
         callback: (
@@ -720,7 +979,7 @@ declare global {
       onAppsChanged: (callback: () => void) => void
       onLocalShortcutsChanged: (callback: () => void) => void
       onCommandAliasesChanged: (callback: () => void) => void
-      onShowPluginPlaceholder: (callback: () => void) => void
+      onShowPluginPlaceholder: (callback: (state: PluginMainWindowLaunchState) => void) => void
       onShowSettings: (callback: () => void) => void
       onAppLaunched: (callback: () => void) => void
       onHistoryChanged: (callback: () => void) => void
@@ -807,12 +1066,12 @@ declare global {
       ) => Promise<boolean>
       superPanelSearchWindowCommands: (windowInfo: SuperPanelWindowInfo) => Promise<void>
       onSuperPanelWindowCommandsData: (
-        callback: (data: { requestId?: number; results: any[] }) => void
+        callback: (data: {
+          requestId?: number
+          results: any[]
+          snapshot?: PanelSearchSnapshot
+        }) => void
       ) => void
-      onSuperPanelSearchWindowCommands: (
-        callback: (data: { requestId: number; windowInfo: SuperPanelWindowInfo }) => void
-      ) => void
-      sendSuperPanelWindowCommandsResult: (data: { requestId: number; results: any[] }) => void
       // 悬浮球
       floatingBall: {
         setEnabled: (enabled: boolean) => Promise<{ success: boolean }>

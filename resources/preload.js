@@ -1,4 +1,7 @@
 const electron = require('electron')
+// 在 preload 上下文中解析模块，避免页面通过 contextBridge 取值时触发文件访问。
+const { ZBrowserClient } = require('./zbrowser/client')
+const pluginWindowCreationChannel = 'plugin-window:creation-complete'
 
 // ── plugin.api 统一 IPC 公共方法（与 utools 写法一致）──
 
@@ -84,7 +87,13 @@ electron.ipcRenderer.on('__ipc_sendto_relay__', (_event, payload) => {
   const { senderId, channel, args } = payload
   if (typeof senderId !== 'number') return
   if (typeof channel !== 'string' || !channel) return
-  if (channel === '__ipc_sendto_relay__') return // 防止内部通道递归分发
+  // 禁止中继递归分发或冒充宿主的窗口创建通知和定时任务。
+  if (
+    channel === '__ipc_sendto_relay__' ||
+    channel === pluginWindowCreationChannel ||
+    channel.startsWith('plugin:scheduled-tasks:')
+  )
+    return
   if (!Array.isArray(args)) return
 
   // 兼容边界：只补 senderId，不模拟完整 IpcRendererEvent
@@ -95,21 +104,23 @@ electron.ipcRenderer.on('__ipc_sendto_relay__', (_event, payload) => {
 let enterCallback = null
 // 进入事件粘性缓存：解决 onPluginEnter 晚绑定导致的事件丢失
 let pendingEnterPayload = null
-let pendingEnterMeta = null
 let clipboardChangeCallback = null
 let subInputChangeCallback = null
 let pluginOutCallback = null
 let pluginDetachCallback = null
 let mainPushCallback = null // { callback, selectCallback }
 let hotkeyRecordedCallback = null
-let windowMaterialChangeCallback = null
 let themeChangeCallback = null
 let logEntriesCallback = null
 let foundInPageCallback = null
+let internalApiPermissionsChangedCallback = null
+let scheduledTaskSubscription = null
 // 插件侧注册的 MCP 工具处理器，实际执行时由主进程回调到这里。
 const registeredTools = new Map()
 // 插件侧注册的 provider 处理器，按 type 存放，由主进程聚合后调用。
 const registeredProviders = new Map()
+// 创建回调只属于发起创建的文档和返回的窗口 ID。
+const pluginWindowCallbacks = new Map()
 
 /**
  * 创建懒注册的 IPC 事件监听器。
@@ -138,6 +149,32 @@ function lazyListen(channel, handler) {
 
 // ── 懒注册 IPC 事件实例 ──
 // 以下事件仅在插件调用对应 onXxx 注册回调后才开始监听，避免未订阅时产生无效 IPC 通信
+
+/**
+ * 消费窗口创建通知；失败或关闭时仅清理回调。
+ * @param {Electron.IpcRendererEvent} _event 主进程发送的通知事件。
+ * @param {number} winId 独立窗口 ID。
+ * @param {boolean} ready 窗口是否已到达首次 DOM 就绪。
+ * @returns {void} 无返回值。
+ */
+function completePluginWindowCreation(_event, winId, ready) {
+  // 先清理再执行用户回调，允许回调中继续创建其他窗口。
+  const callback = pluginWindowCallbacks.get(winId)
+  if (!pluginWindowCallbacks.delete(winId)) return
+  if (pluginWindowCallbacks.size === 0) lazyPluginWindowCreation.detach()
+  if (!ready) return
+
+  try {
+    callback()
+  } catch (error) {
+    console.warn('[pluginWindow:callback] 窗口创建回调执行失败:', error)
+  }
+}
+
+const lazyPluginWindowCreation = lazyListen(
+  pluginWindowCreationChannel,
+  completePluginWindowCreation
+)
 
 // 剪贴板变化事件（由 clipboard.onChange 触发注册）
 const lazyClipboardChange = lazyListen('clipboard-change', (_e, item) => {
@@ -220,11 +257,6 @@ const lazyHotkeyRecorded = lazyListen('hotkey-recorded', (_e, shortcut) => {
   if (hotkeyRecordedCallback) hotkeyRecordedCallback(shortcut)
 })
 
-// 窗口材质更新事件（由 internal.onUpdateWindowMaterial 触发注册）
-const lazyWindowMaterial = lazyListen('update-window-material', (_e, material) => {
-  if (windowMaterialChangeCallback) windowMaterialChangeCallback(material)
-})
-
 // 主题信息更新事件（由 onThemeChange 触发注册）
 const lazyThemeChange = lazyListen('update-theme-info', (_e, themeInfo) => {
   if (themeChangeCallback) themeChangeCallback(themeInfo)
@@ -235,34 +267,36 @@ const lazyLogEntries = lazyListen('log-entries', (_e, entries) => {
   if (logEntriesCallback) logEntriesCallback(entries)
 })
 
+// 高级 API 权限数据变化事件（由 internal.onInternalApiPermissionsChanged 触发注册）
+const lazyInternalApiPermissionsChanged = lazyListen('internal-api-permissions-changed', (_e) => {
+  if (internalApiPermissionsChangedCallback) internalApiPermissionsChangedCallback()
+})
+
 // 页面内查找结果事件（由 onFindInPageResult 触发注册）
 const lazyFoundInPage = lazyListen('found-in-page-result', (_e, result) => {
   if (foundInPageCallback) foundInPageCallback(result)
 })
 
 /**
- * 统一派发插件进入事件（已注册回调时调用）
+ * 统一派发插件进入事件（已注册回调时调用）。
+ * @param launchParam 本次插件进入参数
+ * @returns 无返回值
  */
 function dispatchPluginEnter(launchParam) {
   if (!enterCallback) return
-  console.log('[PluginRuntime][Enter] dispatch-now', {
-    assemblyId: launchParam?.__assemblyId,
-    ts: launchParam?.__ts
-  })
+  // 参数已由宿主按本次启动固定，直接交给当前注册的回调。
   enterCallback(launchParam)
 }
 
 /**
- * 回放缓存的进入事件（仅保留最新一条）
+ * 回放缓存的进入事件（仅保留最新一条）。
+ * @returns 无返回值
  */
 function replayPendingPluginEnterIfNeeded() {
   if (!enterCallback || !pendingEnterPayload) return
   const replayPayload = pendingEnterPayload
-  const replayMeta = pendingEnterMeta
   // 清空后再异步回放，避免重复触发
   pendingEnterPayload = null
-  pendingEnterMeta = null
-  console.log('[PluginRuntime][Enter] replay-pending', replayMeta || {})
   queueMicrotask(() => {
     dispatchPluginEnter(replayPayload)
   })
@@ -276,13 +310,11 @@ const osType = electron.ipcRenderer.sendSync('get-os-type')
 /**
  * 创建 zbrowser 客户端实例
  *
- * 加载 client.js 并注入 run() 方法（client.js 本身不包含 run）。
- * run() 将操作队列通过 ipcInvoke 发送到主进程的 ZBrowserExecutor。
+ * 为每个实例注入 run()，通过 IPC 将操作队列交给主进程执行。
  *
  * @returns {object} ZBrowserClient 实例（带 run 方法）
  */
 function createZBrowserClient() {
-  const { ZBrowserClient } = require('./zbrowser/client')
   const client = new ZBrowserClient()
   client.run = async function (ubrowserIdOrOptions, options) {
     if (this._queue.length === 0) throw new Error('no actions run')
@@ -324,7 +356,107 @@ function createZBrowserClient() {
   return client
 }
 
+/**
+ * 发起当前插件的商品付款，并监听一次服务端确认后的成功回调。
+ * @param {{productId:string,orderNo:string,ext?:object}} input 商品及业务订单。
+ * @param {(order:object)=>void} callback 支付成功回调。
+ * @returns {Promise<object>} 创建结果，返回不代表付款成功。
+ * @throws {Error} 参数错误、取消或网络请求失败时抛出。
+ */
+async function requestPluginPayment(input, callback) {
+  if (typeof callback !== 'function') throw new Error('请提供支付成功回调')
+  const requestId = require('node:crypto').randomUUID()
+  let timer
+  /**
+   * 清理本次调用的监听器。
+   * @returns {void} 无返回值。
+   */
+  const cleanup = () => {
+    clearTimeout(timer)
+    electron.ipcRenderer.removeListener('plugin-payment-result', listener)
+    window.removeEventListener('unload', cleanup)
+  }
+  /**
+   * 仅消费属于本次请求的支付通知。
+   * @param {unknown} _event IPC 事件。
+   * @param {object} result 主进程确认结果。
+   * @returns {void} 无返回值。
+   */
+  const listener = (_event, result) => {
+    if (result?.requestId !== requestId) return
+    cleanup()
+    if (result.status === 'paid') {
+      try {
+        Promise.resolve(callback(result.order)).catch((error) =>
+          console.error('【插件支付】回调失败', error)
+        )
+      } catch (error) {
+        console.error('【插件支付】回调失败', error)
+      }
+    }
+  }
+  // 先注册再发 IPC，覆盖复用已支付订单时立即成功的情况。
+  electron.ipcRenderer.on('plugin-payment-result', listener)
+  window.addEventListener('unload', cleanup, { once: true })
+  timer = setTimeout(cleanup, 31 * 60_000)
+  try {
+    return await ipcInvoke('requestPayment', { ...toIpcCloneable(input), requestId })
+  } catch (error) {
+    cleanup()
+    throw error
+  }
+}
+
+/**
+ * 注册当前插件文档接收定时任务的回调，新注册会替换旧回调。
+ * @param {Function} callback 接收任务触发信息，可返回 Promise。
+ * @returns {() => void} 注销本次注册的函数。
+ * @throws {TypeError} 回调不是函数时抛出。
+ */
+function onScheduledTask(callback) {
+  if (typeof callback !== 'function') throw new TypeError('定时任务回调必须是函数')
+  // 用独立的注册对象标记订阅，旧的注销函数不会清掉后续注册。
+  const subscription = { callback }
+  scheduledTaskSubscription = subscription
+  return () => {
+    if (scheduledTaskSubscription === subscription) scheduledTaskSubscription = null
+  }
+}
+
+electron.ipcRenderer.on('plugin:scheduled-tasks:has-handler', (_event, { callId }) => {
+  electron.ipcRenderer.send(`plugin:scheduled-tasks:handler-${callId}`, !!scheduledTaskSubscription)
+})
+
+electron.ipcRenderer.on('plugin:scheduled-tasks:run', async (_event, { callId, trigger }) => {
+  const channel = `plugin:scheduled-tasks:result-${callId}`
+  const callback = scheduledTaskSubscription?.callback
+  if (!callback) {
+    electron.ipcRenderer.send(channel, { success: false, error: '插件未注册定时任务回调' })
+    return
+  }
+
+  // 等回调完成后报告结果，避免把仍在运行的任务提前记为成功。
+  try {
+    await callback(trigger)
+    electron.ipcRenderer.send(channel, { success: true })
+  } catch (error) {
+    electron.ipcRenderer.send(channel, {
+      success: false,
+      error: error instanceof Error ? error.message : String(error)
+    })
+  }
+})
+
 window.ztools = {
+  scheduledTasks: {
+    create: (options) =>
+      electron.ipcRenderer.invoke('plugin:scheduled-tasks:create', toIpcCloneable(options)),
+    list: () => electron.ipcRenderer.invoke('plugin:scheduled-tasks:list'),
+    remove: (code) => electron.ipcRenderer.invoke('plugin:scheduled-tasks:remove', code),
+    on: onScheduledTask
+  },
+  requestPayment: requestPluginPayment,
+  getPaymentRecords: (query = {}) => ipcInvoke('getPaymentRecords', toIpcCloneable(query)),
   getAppName: () => 'ZTools',
   // 获取拖放文件的路径（Electron webUtils）
   getPathForFile: (file) => electron.webUtils.getPathForFile(file),
@@ -399,10 +531,15 @@ window.ztools = {
     console.log('插件请求 simulateMouseRightClick', { x, y })
     return electron.ipcRenderer.sendSync('simulate-mouse-right-click', x, y)
   },
+  /**
+   * 注册插件进入回调，并补发注册前收到的最新一次进入事件。
+   * @param callback 插件进入回调
+   * @returns 回调注册完成后结束的 Promise
+   */
   onPluginEnter: async (callback) => {
     console.log('插件请求onPluginEnter')
     enterCallback = callback
-    console.log('[PluginRuntime][Enter] enter-handler-registered')
+    // 重复注册替换旧回调，晚注册仍可收到最近一次进入参数。
     replayPendingPluginEnterIfNeeded()
   },
   // 插件退出事件
@@ -430,11 +567,15 @@ window.ztools = {
       lazyMainPushSelect.attach()
     }
   },
-  // 兼容旧api
+  /**
+   * 兼容旧进入 API，与 onPluginEnter 共用同一个回调和晚绑定缓存。
+   * @param callback 插件进入回调
+   * @returns 回调注册完成后结束的 Promise
+   */
   onPluginReady: async (callback) => {
     console.log('插件请求onPluginReady')
     enterCallback = callback
-    console.log('[PluginRuntime][Enter] enter-handler-registered(by-ready)')
+    // 保持旧 API 与新 API 后注册覆盖前注册的兼容语义。
     replayPendingPluginEnterIfNeeded()
   },
   // 显示系统通知
@@ -573,12 +714,15 @@ window.ztools = {
     const data = electron.ipcRenderer.sendSync('show-open-dialog', options)
     return data
   },
-  // 屏幕截图
+  /**
+   * 启动宿主截图，结束后保持主窗口隐藏。
+   * @param {Function | undefined} callback 接收截图和选区的回调。
+   * @returns {Promise<void>} 截图结束并回调后完成的 Promise。
+   */
   screenCapture: async (callback) => {
+    // 由宿主统一安排隐藏窗口和取帧的时机。
     const { image, bounds } = await electron.ipcRenderer.invoke('screen-capture')
-    if (callback && typeof callback === 'function') {
-      callback(image, bounds)
-    }
+    if (typeof callback === 'function') callback(image, bounds)
   },
   // 屏幕取色
   screenColorPick: async (callback) => {
@@ -587,10 +731,11 @@ window.ztools = {
       callback({ hex: result.hex, rgb: result.rgb })
     }
   },
-  // 显示主窗口
-  showMainWindow: async () => {
-    return await electron.ipcRenderer.invoke('show-main-window')
-  },
+  /**
+   * 同步请求显示主窗口。
+   * @returns {boolean} 显示成功时返回 true，分离窗口、自建窗口或唤起失败时返回 false。
+   */
+  showMainWindow: () => electron.ipcRenderer.sendSync('show-main-window'),
   // 拖动文件到外部
   startDrag: (filePath) => electron.ipcRenderer.send('start-drag-file', filePath),
   // 隐藏主窗口
@@ -613,18 +758,25 @@ window.ztools = {
   hideMainWindowTypeString: (text) => {
     return electron.ipcRenderer.sendSync('hide-main-window-type-string', text)
   },
-  // 创建独立窗口（白名单动态挂载模式，与 utools 一致）
+  /**
+   * 创建插件独立窗口并挂载允许调用的代理方法。
+   * @param {string} url 窗口的本地页面地址。
+   * @param {object} options 窗口创建配置。
+   * @param {Function} [callback] 此窗口首次 DOM 就绪时执行的可选回调。
+   * @returns {object} 包含窗口 ID 和可用窗口方法的代理。
+   * @throws {Error} 主进程拒绝创建或窗口配置无效时抛出错误。
+   */
   createBrowserWindow: (url, options, callback) => {
-    // 注册 callback（子窗口 dom-ready 时由主进程在父窗口触发）
-    if (typeof callback === 'function') {
-      window.ztools.__event__ = window.ztools.__event__ || {}
-      window.ztools.__event__.createBrowserWindowCallback = callback
-    }
-
     // 同步创建窗口，返回 { id, methods[], invokes[], webContents: { id, methods[], invokes[] } }
-    const result = ipcSendSync('createBrowserWindow', { url, options })
-
+    const wantsCallback = typeof callback === 'function'
+    const result = ipcSendSync('createBrowserWindow', { url, options, wantsCallback })
     const winId = result.id
+
+    // 创建通知经异步 IPC 送达，当前同步调用会先登记返回的窗口 ID。
+    if (wantsCallback) {
+      pluginWindowCallbacks.set(winId, callback)
+      lazyPluginWindowCreation.attach()
+    }
 
     // ── 挂载 BrowserWindow 同步方法 ──
     result.methods.forEach((method) => {
@@ -711,6 +863,15 @@ window.ztools = {
   readCurrentFolderPath: () => electron.ipcRenderer.invoke('plugin:read-current-folder-path'),
   // 读取当前浏览器窗口 URL（前提当前活动系统窗口是受支持浏览器）
   readCurrentBrowserUrl: () => electron.ipcRenderer.invoke('plugin:read-current-browser-url'),
+  // 申请宿主高级 API（internal）使用权限，附带要申请的 API 通道名列表与用途说明
+  requestInternalApiPermissions: (apis, reason) =>
+    electron.ipcRenderer.invoke('plugin:request-internal-api-permissions', apis, reason),
+  // 等待用户处理本次申请，再返回本次申请中已生效的通道。
+  requestInternalApiPermissionsAndWait: (apis, reason) =>
+    electron.ipcRenderer.invoke('plugin:request-internal-api-permissions-and-wait', apis, reason),
+  // 查询当前插件自身的高级 API 授权状态（fullAccess / granted / pending）
+  getInternalApiPermissions: () =>
+    electron.ipcRenderer.invoke('plugin:get-internal-api-permissions'),
   // 获取文件系统图标（返回 base64 Data URL，同步）
   getFileIcon: (filePath) => electron.ipcRenderer.sendSync('get-file-icon', filePath),
   // 插件跳转
@@ -1030,12 +1191,13 @@ window.ztools = {
         pluginName,
         configPath
       ),
-    packageDevProject: async (pluginName, packagePath, version) =>
+    packageDevProject: async (pluginName, packagePath, version, outputMode) =>
       await electron.ipcRenderer.invoke(
         'internal:package-dev-project',
         pluginName,
         packagePath,
-        version
+        version,
+        outputMode
       ),
     deletePlugin: async (pluginPath, options) =>
       await electron.ipcRenderer.invoke('internal:delete-plugin', pluginPath, options),
@@ -1043,6 +1205,27 @@ window.ztools = {
       await electron.ipcRenderer.invoke('internal:get-running-plugins'),
     killPlugin: async (pluginPath) =>
       await electron.ipcRenderer.invoke('internal:kill-plugin', pluginPath),
+    /**
+     * 读取当前账号的市场安装记录。
+     * @returns {Promise<Array>} 按安装时间排序的记录。
+     */
+    getMarketInstallHistory: () =>
+      electron.ipcRenderer.invoke('internal:get-market-install-history'),
+    /**
+     * 删除当前账号所选未安装插件的历史。
+     * @param {string} username 设置页显示的账号。
+     * @param {string[]} names 选中的插件名称。
+     * @returns {Promise<{removed: number, installed: number, failed: number, error?: string}>} 删除结果。
+     */
+    deleteMarketInstallHistory: (username, names) =>
+      electron.ipcRenderer.invoke('internal:delete-market-install-history', username, names),
+    /**
+     * 将本机兼容的市场插件合并到当前账号记录。
+     * @param {string} username 设置页显示的账号。
+     * @returns {Promise<{added: number, failed: number, error?: string}>} 合并结果。
+     */
+    mergeLocalMarketInstallHistory: (username) =>
+      electron.ipcRenderer.invoke('internal:merge-local-market-install-history', username),
     fetchPluginMarket: async () =>
       await electron.ipcRenderer.invoke('internal:fetch-plugin-market'),
     fetchPluginMarketRecommendations: async (limit) =>
@@ -1089,6 +1272,8 @@ window.ztools = {
       await electron.ipcRenderer.invoke('internal:install-plugin-from-npm', options),
     getPluginReadme: async (pluginPathOrName, pluginName) =>
       await electron.ipcRenderer.invoke('internal:get-plugin-readme', pluginPathOrName, pluginName),
+    getPluginReleaseHistory: async (pluginName, offset) =>
+      await electron.ipcRenderer.invoke('internal:get-plugin-release-history', pluginName, offset),
     getPluginDocKeys: async (pluginRef) =>
       await electron.ipcRenderer.invoke('internal:get-plugin-doc-keys', pluginRef),
     getPluginDoc: async (pluginRef, docKey) =>
@@ -1140,6 +1325,15 @@ window.ztools = {
     // ==================== 系统设置 API ====================
     setWindowOpacity: async (opacity) =>
       await electron.ipcRenderer.invoke('internal:set-window-opacity', opacity),
+    /**
+     * 预览、保存或重置指定主题的窗口背景色。
+     * @param {'light' | 'dark'} mode 要更新的主题
+     * @param {string | null} color RGBA 色值，null 在预览时恢复保存值，在保存时移除覆盖值
+     * @param {boolean} preview 是否仅更新窗口预览
+     * @returns {Promise<void>} 主进程完成更新后结束的 Promise
+     */
+    updateWindowBackground: (mode, color, preview) =>
+      electron.ipcRenderer.invoke('internal:update-window-background', mode, color, preview),
     setWindowDefaultHeight: async (height) =>
       await electron.ipcRenderer.invoke('internal:set-window-default-height', height),
     /**
@@ -1149,8 +1343,6 @@ window.ztools = {
      */
     setCompactMainWindowHeader: async (enabled) =>
       await electron.ipcRenderer.invoke('internal:set-compact-main-window-header', enabled),
-    setWindowMaterial: async (material) =>
-      await electron.ipcRenderer.invoke('internal:set-window-material', material),
     getWindowMaterial: async () =>
       await electron.ipcRenderer.invoke('internal:get-window-material'),
     selectAvatar: async () => await electron.ipcRenderer.invoke('internal:select-avatar'),
@@ -1254,14 +1446,6 @@ window.ztools = {
     updateSearchWallpaper: async (wallpaper) =>
       await electron.ipcRenderer.invoke('internal:update-search-wallpaper', wallpaper),
 
-    // 监听窗口材质更新
-    onUpdateWindowMaterial: (callback) => {
-      windowMaterialChangeCallback = callback
-      if (callback) {
-        lazyWindowMaterial.attach()
-      }
-    },
-
     // ==================== 应用更新 API ====================
     updaterCheckUpdate: async () =>
       await electron.ipcRenderer.invoke('internal:updater-check-update'),
@@ -1330,34 +1514,71 @@ window.ztools = {
      */
     syncAICheckin: async () => await electron.ipcRenderer.invoke('sync:ai-checkin'),
     /**
-     * 创建官方 AI 积分充值订单。
-     * @param {string} amount 人民币充值金额
-     * @returns {Promise<unknown>} 订单创建结果
+     * 创建当前账号的微信支付订单。
+     * @param {string} uid 当前账号。
+     * @param {'zcoin'|'support'} kind 支付业务。
+     * @param {number} amount Z 币整数或赞助分数。
+     * @param {string} requestKey 本次购买的去重请求号。
+     * @returns {Promise<object>} 订单结果。
      */
-    syncCreateAIRechargeOrder: async (amount) =>
-      await electron.ipcRenderer.invoke('sync:create-ai-recharge-order', amount),
+    syncCreateWeChatOrder: (uid, kind, amount, requestKey) =>
+      electron.ipcRenderer.invoke('sync:create-wechat-order', uid, kind, amount, requestKey),
     /**
-     * 查询官方 AI 积分充值订单状态。
-     * @param {string} orderId 服务端订单编号
-     * @returns {Promise<unknown>} 订单查询结果
+     * 查询当前账号的微信支付订单。
+     * @param {string} uid 当前账号。
+     * @param {'zcoin'|'support'} kind 支付业务。
+     * @param {string} id 订单号。
+     * @returns {Promise<object>} 支付结果。
      */
-    syncGetAIRechargeOrder: async (orderId) =>
-      await electron.ipcRenderer.invoke('sync:get-ai-recharge-order', orderId),
+    syncGetWeChatOrder: (uid, kind, id) =>
+      electron.ipcRenderer.invoke('sync:get-wechat-order', uid, kind, id),
     /**
-     * 在独立支付窗口中打开爱发电收银台。
-     * @param {string} paymentUrl 服务端签发的收银台链接
-     * @returns {Promise<unknown>} 页面打开结果
+     * 使用当前账号的 Z 币兑换 AI 积分。
+     * @param {string} uid 当前账号。
+     * @param {number} amount 要扣除的 Z 币数量。
+     * @param {string} requestKey 本次兑换的去重请求号。
+     * @returns {Promise<unknown>} 兑换结果。
      */
-    syncOpenAIRechargeURL: async (paymentUrl) =>
-      await electron.ipcRenderer.invoke('sync:open-ai-recharge-url', paymentUrl),
+    syncExchangeZCoins: (uid, amount, requestKey) =>
+      electron.ipcRenderer.invoke('sync:exchange-zcoins', uid, amount, requestKey),
     /**
-     * 关闭当前爱发电支付窗口并恢复 ZTools 主窗口。
-     * @returns {Promise<unknown>} 窗口关闭结果
+     * 查询当前账号已提交的兑换结果。
+     * @param {string} uid 当前账号。
+     * @param {string} id 兑换记录号。
+     * @returns {Promise<unknown>} 兑换状态。
      */
-    syncCloseAIRechargeWindow: async () =>
-      await electron.ipcRenderer.invoke('sync:close-ai-recharge-window'),
+    syncGetZCoinExchange: (uid, id) =>
+      electron.ipcRenderer.invoke('sync:get-zcoin-exchange', uid, id),
+    /**
+     * 获取当前官方账号的同步套餐状态。
+     * @param {string} uid 当前官方账号。
+     * @returns {Promise<object>} 同步套餐、到期时间和 Z 币余额。
+     */
+    syncGetOfficialSubscription: (uid) =>
+      electron.ipcRenderer.invoke('sync:get-official-subscription', uid),
+    /**
+     * 使用 Z 币开通或续费官方同步。
+     * @param {{uid: string, planId: string, requestKey: string}} input 账号、套餐和去重请求号。
+     * @returns {Promise<object>} 最新套餐和余额，或错误。
+     */
+    syncPurchaseOfficialSubscription: (input) =>
+      electron.ipcRenderer.invoke('sync:purchase-official-subscription', input),
     syncGetAccountProfile: async () =>
       await electron.ipcRenderer.invoke('sync:get-account-profile'),
+    /**
+     * 通过主进程为当前官方账号领取当日夸克推广。
+     * @param {string} uid 设置界面当前展示的账号。
+     * @returns {Promise<object>} 推广条目或调用错误。
+     */
+    syncClaimQuarkPromotion: (uid) =>
+      electron.ipcRenderer.invoke('sync:claim-quark-promotion', uid),
+    /**
+     * 将条目 ID 和校验码交给主进程校验。
+     * @param {{uid: string, id: number, verificationCode: string}} input 当前账号和校验参数。
+     * @returns {Promise<object>} 校验状态、余额及剩余尝试次数，或调用错误。
+     */
+    syncVerifyQuarkPromotion: (input) =>
+      electron.ipcRenderer.invoke('sync:verify-quark-promotion', input),
     syncUploadAccountAvatar: async (avatarPath) =>
       await electron.ipcRenderer.invoke('sync:upload-account-avatar', avatarPath),
     syncRetryNow: async () => await electron.ipcRenderer.invoke('sync:retry-now'),
@@ -1384,6 +1605,12 @@ window.ztools = {
       await electron.ipcRenderer.invoke('sync:github-open-browser', params),
     syncGithubPollStatus: async (params) =>
       await electron.ipcRenderer.invoke('sync:github-poll-status', params),
+    /**
+     * 在宿主中发起或完成 LINUX DO 授权。
+     * @param {object} request 授权操作及其会话参数。
+     * @returns {Promise<object>} 授权状态或结果。
+     */
+    syncLinuxDOAuth: (request) => electron.ipcRenderer.invoke('sync:linuxdo-auth', request),
     // 更新用户昵称
     syncUpdateNickname: async (params) =>
       await electron.ipcRenderer.invoke('sync:update-nickname', params),
@@ -1423,6 +1650,25 @@ window.ztools = {
       return () => electron.ipcRenderer.removeListener('command-aliases-changed', handler)
     },
 
+    // ==================== 定时任务 API ====================
+    getScheduledTasks: async () =>
+      await electron.ipcRenderer.invoke('internal:get-scheduled-tasks'),
+    previewScheduledTask: (schedule) =>
+      electron.ipcRenderer.invoke('internal:preview-scheduled-task', toIpcCloneable(schedule)),
+    saveScheduledTask: async (draft) =>
+      await electron.ipcRenderer.invoke('internal:save-scheduled-task', draft),
+    deleteScheduledTask: async (id) =>
+      await electron.ipcRenderer.invoke('internal:delete-scheduled-task', id),
+    runScheduledTask: async (id) =>
+      await electron.ipcRenderer.invoke('internal:run-scheduled-task', id),
+    onScheduledTasksChanged: (callback) => {
+      const handler = (_event) => {
+        if (typeof callback === 'function') callback()
+      }
+      electron.ipcRenderer.on('scheduled-tasks-changed', handler)
+      return () => electron.ipcRenderer.removeListener('scheduled-tasks-changed', handler)
+    },
+
     // ==================== 其他 API ====================
     revealInFinder: async (path) =>
       await electron.ipcRenderer.invoke('internal:reveal-in-finder', path),
@@ -1430,6 +1676,54 @@ window.ztools = {
     // 通知主渲染进程禁用指令列表已更改
     notifyDisabledCommandsChanged: async () =>
       await electron.ipcRenderer.invoke('internal:notify-disabled-commands-changed'),
+
+    // 通知主渲染进程插件列表已更改（失效指令缓存并刷新已安装列表与搜索索引）
+    notifyPluginsChanged: async () =>
+      await electron.ipcRenderer.invoke('internal:notify-plugins-changed'),
+
+    // 采纳插件目录中已存在的实体并登记到已安装注册表（同名已注册时为 no-op）
+    adoptPluginEntity: async (entityPath) =>
+      await electron.ipcRenderer.invoke('internal:adopt-plugin-entity', entityPath),
+
+    // ==================== 高级 API 权限管理（设置页） ====================
+    // 读取待审申请、按通道授权名单、完全授权名单与可用通道清单
+    getInternalApiGrants: async () =>
+      await electron.ipcRenderer.invoke('internal:get-internal-api-grants'),
+    // 设置指定插件的授权通道列表（空数组等价移除全部授权）
+    setPluginInternalApiGrants: async (pluginName, apis) =>
+      await electron.ipcRenderer.invoke(
+        'internal:set-plugin-internal-api-grants',
+        pluginName,
+        apis
+      ),
+    // 整体启停插件的高级 API 授权（停用仅挂起配置，不清除既有授权）
+    setPluginInternalApiDisabled: async (pluginName, disabled) =>
+      await electron.ipcRenderer.invoke(
+        'internal:set-plugin-internal-api-disabled',
+        pluginName,
+        disabled
+      ),
+    // 设置插件完全授权（全部高级 API）状态；降级时按通道明细由调用方随后写入
+    setPluginInternalApiFullAccess: async (pluginName, fullAccess) =>
+      await electron.ipcRenderer.invoke(
+        'internal:set-plugin-internal-api-full-access',
+        pluginName,
+        fullAccess
+      ),
+    // 审批（传入通道数组）或驳回（传 null）插件的授权申请
+    resolveInternalApiRequest: async (pluginName, grantedApis) =>
+      await electron.ipcRenderer.invoke(
+        'internal:resolve-internal-api-request',
+        pluginName,
+        grantedApis
+      ),
+    // 监听授权数据变化（申请提交 / 审批 / 名单变更时触发）
+    onInternalApiPermissionsChanged: (callback) => {
+      if (callback && typeof callback === 'function') {
+        internalApiPermissionsChangedCallback = callback
+        lazyInternalApiPermissionsChanged.attach()
+      }
+    },
 
     // 固定/取消固定指令到搜索窗口
     pinApp: async (app) => await electron.ipcRenderer.invoke('internal:pin-app', app),
@@ -1779,7 +2073,13 @@ window.ztools = {
   }
 }
 
-electron.ipcRenderer.on('on-plugin-enter', (event, launchParam) => {
+/**
+ * 接收宿主进入通知，回调未注册时仅保留最新一次参数。
+ * @param _event Electron IPC 事件
+ * @param launchParam 本次插件进入参数
+ * @returns 无返回值
+ */
+function receivePluginEnter(_event, launchParam) {
   console.log('插件进入参数:', launchParam)
   if (enterCallback) {
     dispatchPluginEnter(launchParam)
@@ -1788,12 +2088,9 @@ electron.ipcRenderer.on('on-plugin-enter', (event, launchParam) => {
 
   // 晚绑定场景：先缓存最近一次 enter，待 onPluginEnter 注册后回放
   pendingEnterPayload = launchParam
-  pendingEnterMeta = {
-    assemblyId: launchParam?.__assemblyId,
-    ts: launchParam?.__ts
-  }
-  console.log('[PluginRuntime][Enter] enter-received-buffered', pendingEnterMeta)
-})
+}
+
+electron.ipcRenderer.on('on-plugin-enter', receivePluginEnter)
 
 // 监听子输入框变化事件
 electron.ipcRenderer.on('sub-input-change', (event, details) => {
@@ -1880,11 +2177,8 @@ function handlePluginEscape(event) {
 window.addEventListener('keydown', handlePluginEscape, false)
 
 // 监听主进程获取插件模式的请求
-electron.ipcRenderer.on('get-plugin-mode', (event, { featureCode, callId }) => {
-  // console.log('收到获取插件模式请求:', featureCode)
-  const mode =
-    window.exports && window.exports[featureCode] ? window.exports[featureCode].mode : undefined
-  electron.ipcRenderer.send(`plugin-mode-result-${callId}`, mode)
+electron.ipcRenderer.on('get-plugin-mode', (_event, { featureCode, callId }) => {
+  electron.ipcRenderer.send(`plugin-mode-result-${callId}`, window.exports?.[featureCode]?.mode)
 })
 
 // ==================== 列表模式 (mode: 'list') ====================

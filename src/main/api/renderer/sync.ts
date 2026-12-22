@@ -1,4 +1,5 @@
-import { BrowserWindow, ipcMain, session, shell } from 'electron'
+import { MainWindowClient, type MainWindowSource } from '../../common/mainWindowClient'
+import { ipcMain, shell } from 'electron'
 import { readFile } from 'fs/promises'
 import path from 'path'
 import { fileURLToPath } from 'url'
@@ -28,32 +29,30 @@ import {
   saveSyncProfile,
   type SyncProfile
 } from '../../core/sync/syncProfileService'
-import { OFFICIAL_SYNC_SERVER_URL } from '../../../shared/syncServerUrl'
-import {
-  AFDIAN_PAYMENT_SELECT_WECHAT_SCRIPT,
-  isAllowedAfdianCheckoutURL
-} from '../../core/afdianPayment.js'
+import { OFFICIAL_SERVER_HTTP_URL, OFFICIAL_SYNC_SERVER_URL } from '../../../shared/syncServerUrl'
+import type { LinuxDOAuthRequest, LinuxDOAuthResponse } from '../../../shared/linuxDOAuth'
+import type { WeChatPaymentKind } from '../../../shared/wechatPayment'
 import officialAIService from '../../core/officialAIService.js'
 import type { PluginManager } from '../../managers/pluginManager'
-
-// ZTools 已经确定了赞助金额和月份，支付页只保留订单信息、支付方式和提交按钮。
-// 这些选择器对应爱发电收银台的金额/月份选择组件，样式也会覆盖后续动态渲染的节点。
-const AFDIAN_PAYMENT_HIDE_AMOUNT_CSS = `
-.vm-p-level,
-.pick-month-box,
-.quick-time-select {
-  display: none !important;
-}
-`
+import { MARKET_INSTALL_HISTORY_PREFIX } from '../../../shared/marketInstallHistory'
+import type {
+  OfficialSyncPurchaseInput,
+  OfficialSyncSubscription,
+  OfficialSyncSubscriptionResult
+} from '../../../shared/officialSyncSubscription'
+import type {
+  QuarkPromotion,
+  QuarkPromotionResult,
+  QuarkPromotionVerification,
+  QuarkPromotionVerificationInput
+} from '../../../shared/quarkPromotion'
 
 /**
  * 同步 API（WebSocket 版）
  */
-export class SyncAPI {
+export class SyncAPI extends MainWindowClient {
   private syncClient: SyncClient | null = null
   private pluginManager: PluginManager | null = null
-  private mainWindow: BrowserWindow | null = null
-  private paymentWindow: BrowserWindow | null = null
   private lastSyncTimeSave: Promise<void> = Promise.resolve()
   private lastPersistedSyncTime = 0
   private statusNotifyTimer: ReturnType<typeof setTimeout> | null = null
@@ -63,11 +62,11 @@ export class SyncAPI {
 
   /**
    * 初始化同步客户端、IPC 和账号凭据状态监听。
-   * @param mainWindow 主窗口实例；当前同步通知直接发送到设置插件。
+   * @param mainWindow 主窗口实例或当前宿主提供器。
    * @param pluginManager 插件管理器，用于向设置插件发送状态更新。
    * @returns 无返回值。
    */
-  public init(mainWindow?: BrowserWindow, pluginManager?: PluginManager): void {
+  public init(mainWindow?: MainWindowSource, pluginManager?: PluginManager): void {
     this.mainWindow = mainWindow || null
     this.pluginManager = pluginManager || null
     this.recreateSyncClient()
@@ -118,6 +117,11 @@ export class SyncAPI {
     this.bindSyncClientEvents(this.syncClient)
   }
 
+  /**
+   * 将同步客户端状态及已经应用的远端记录变化通知设置插件。
+   * @param client 当前账号的同步客户端。
+   * @returns 无返回值。
+   */
   private bindSyncClientEvents(client: SyncClient): void {
     client.on('state', (state: string) => {
       this.sendStatusPatch({ state })
@@ -127,7 +131,10 @@ export class SyncAPI {
       this.scheduleStatusChanged()
     })
     client.on('pull', (docs: any[]) => {
-      void docs
+      // 首次拉取和实时推送都在文档落盘后触发。仅安装历史变化才刷新个人中心。
+      if (docs.some((doc) => doc._id?.startsWith(MARKET_INSTALL_HISTORY_PREFIX))) {
+        this.sendStatusPatch({ marketInstallHistoryChanged: true })
+      }
       this.scheduleStatusChanged()
     })
     client.on('sync-error', (msg: string) => {
@@ -715,51 +722,47 @@ export class SyncAPI {
       }
     })
 
-    ipcMain.handle('sync:create-ai-recharge-order', async (_event, amount: string) => {
-      try {
-        return { success: true, order: await officialAIService.createRechargeOrder(amount) }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '创建赞助订单失败'
-        }
-      }
-    })
+    ipcMain.handle(
+      'sync:create-wechat-order',
+      (_event, uid: string, kind: WeChatPaymentKind, amount: number, requestKey: string) =>
+        this.zCoinPaymentResult(officialAIService.createWeChatOrder(uid, kind, amount, requestKey))
+    )
+    ipcMain.handle(
+      'sync:get-wechat-order',
+      (_event, uid: string, kind: WeChatPaymentKind, id: string) =>
+        this.zCoinPaymentResult(officialAIService.getWeChatOrder(uid, kind, id))
+    )
+    ipcMain.handle(
+      'sync:exchange-zcoins',
+      (_event, uid: string, amount: number, requestKey: string) =>
+        this.zCoinPaymentResult(officialAIService.exchangeZCoins(uid, amount, requestKey))
+    )
+    ipcMain.handle('sync:get-zcoin-exchange', (_event, uid: string, id: string) =>
+      this.zCoinPaymentResult(officialAIService.getZCoinExchange(uid, id))
+    )
+    ipcMain.handle('sync:get-official-subscription', (_event, uid: string) =>
+      this.requestOfficialSyncSubscription(uid)
+    )
+    ipcMain.handle(
+      'sync:purchase-official-subscription',
+      (_event, input: OfficialSyncPurchaseInput) =>
+        this.requestOfficialSyncSubscription(input.uid, {
+          planId: input.planId,
+          requestKey: input.requestKey
+        })
+    )
 
-    ipcMain.handle('sync:get-ai-recharge-order', async (_event, orderId: string) => {
-      try {
-        return { success: true, order: await officialAIService.getRechargeOrder(orderId) }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '查询赞助订单失败'
-        }
-      }
-    })
-
-    ipcMain.handle('sync:open-ai-recharge-url', async (_event, paymentUrl: string) => {
-      try {
-        await this.openAfdianPaymentURL(paymentUrl)
-        return { success: true }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '打开支付页面失败'
-        }
-      }
-    })
-
-    ipcMain.handle('sync:close-ai-recharge-window', () => {
-      try {
-        this.closeAfdianPaymentWindow()
-        return { success: true }
-      } catch (error: unknown) {
-        return {
-          success: false,
-          error: error instanceof Error ? error.message : '关闭支付窗口失败'
-        }
-      }
-    })
+    ipcMain.handle('sync:claim-quark-promotion', (_event, uid: string) =>
+      this.requestQuarkPromotion<QuarkPromotion>(uid, 'claim')
+    )
+    ipcMain.handle(
+      'sync:verify-quark-promotion',
+      (_event, input: QuarkPromotionVerificationInput) =>
+        this.requestQuarkPromotion<QuarkPromotionVerification>(input.uid, 'verify', {
+          id: input.id,
+          verificationCode: input.verificationCode
+        })
+    )
 
     ipcMain.handle('sync:get-account-profile', async () => {
       try {
@@ -1048,6 +1051,10 @@ export class SyncAPI {
       }
     )
 
+    ipcMain.handle('sync:linuxdo-auth', (_event, request: LinuxDOAuthRequest) =>
+      this.requestLinuxDOAuth(request)
+    )
+
     // 更新用户昵称
     ipcMain.handle(
       'sync:update-nickname',
@@ -1135,120 +1142,211 @@ export class SyncAPI {
   }
 
   /**
-   * 创建受控的独立窗口打开服务端签发的爱发电收银台，并隐藏 ZTools 主窗口。
-   * @param paymentUrl 服务端充值订单返回的收银台链接。
-   * @returns 系统接受打开请求后结束的 Promise。
-   * @throws 链接不符合固定爱发电收银台格式或系统无法打开链接时抛出错误。
+   * 将 Z 币服务结果转换为设置插件的 IPC 响应。
+   * @param request 已发起的余额操作。
+   * @returns 订单数据或可展示的错误。
    */
-  private async openAfdianPaymentURL(paymentUrl: string): Promise<void> {
-    if (!isAllowedAfdianCheckoutURL(paymentUrl)) throw new Error('支付链接无效')
-    // E2E 保留隐藏窗口的真实行为，但不创建网络窗口或影响用户环境。
-    if (process.env.ZTOOLS_E2E === '1') {
-      this.mainWindow?.hide()
-      return
+  private async zCoinPaymentResult<T>(
+    request: Promise<T>
+  ): Promise<{ success: boolean; data?: T; error?: string }> {
+    try {
+      return { success: true, data: await request }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : 'Z 币操作失败' }
     }
+  }
 
-    // 复用已有支付窗口，避免用户重复点击生成多个收银台窗口。
-    if (this.paymentWindow && !this.paymentWindow.isDestroyed()) {
-      this.paymentWindow.show()
-      this.paymentWindow.focus()
-      this.mainWindow?.hide()
-      await this.paymentWindow.loadURL(paymentUrl)
-      await this.applyAfdianPaymentStyles(this.paymentWindow)
-      await this.selectAfdianWechatPayment(this.paymentWindow)
-      return
-    }
-
-    const paymentSession = session.fromPartition('persist:ztools-afdian-payment')
-
-    const paymentWindow = new BrowserWindow({
-      width: 480,
-      height: 760,
-      minWidth: 400,
-      minHeight: 600,
-      show: false,
-      title: '赞助送积分',
-      autoHideMenuBar: true,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        // 使用持久化且独立的分区，保留爱发电登录状态并避免和其他页面共享 Cookie。
-        session: paymentSession
+  /**
+   * 使用当前官方账号查看或购买官方同步套餐。
+   * @param uid 设置界面显示的账号。
+   * @param purchase 购买时提交的套餐及去重请求号。
+   * @returns 订阅状态，或错误及能否确认该购买未扣费。
+   */
+  private async requestOfficialSyncSubscription(
+    uid: string,
+    purchase?: Omit<OfficialSyncPurchaseInput, 'uid'>
+  ): Promise<OfficialSyncSubscriptionResult> {
+    const fallback = purchase ? '提交官方同步订单失败，请重试' : '获取官方同步状态失败'
+    try {
+      // 始终使用官方服务器和发起操作时的账号，私有同步配置不参与请求。
+      const config = await this.loadOfficialConfig()
+      if (!uid || !config?.token || config.username !== uid) {
+        return { success: false, error: '登录状态已变更，请重新登录' }
       }
-    })
-    this.paymentWindow = paymentWindow
-    paymentWindow.on('closed', () => {
-      if (this.paymentWindow === paymentWindow) this.paymentWindow = null
-    })
-    // 支付页只允许在爱发电站内打开新页面，避免外部页面借窗口跳转任意地址。
-    paymentWindow.webContents.setWindowOpenHandler(({ url }) => {
-      try {
-        const parsed = new URL(url)
-        return parsed.protocol === 'https:' && parsed.hostname === 'ifdian.net'
-          ? { action: 'allow' }
-          : { action: 'deny' }
-      } catch {
-        return { action: 'deny' }
+      const endpoint = `${this.syncServerUrlToHttp(config.serverUrl)}/api/account/official-sync/subscription`
+      /**
+       * 使用同一账号令牌发送请求，认证刷新后保留原购买请求号。
+       * @param token 当前官方账号令牌。
+       * @returns 官方同步接口的响应。
+       */
+      const send = (token: string): Promise<Response> =>
+        fetch(endpoint, {
+          method: purchase ? 'POST' : 'GET',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: purchase ? JSON.stringify(purchase) : undefined,
+          signal: AbortSignal.timeout(15_000)
+        })
+      let response = await send(config.token)
+      if (response.status === 401 && config.refreshToken) {
+        const refreshed = await this.refreshOfficialToken(config)
+        if (refreshed?.token) response = await send(refreshed.token)
       }
-    })
-
-    // 先显示空白/加载中的支付窗口，避免网络或爱发电首屏加载较慢时用户误以为没有响应。
-    paymentWindow.show()
-    paymentWindow.focus()
-    this.mainWindow?.hide()
-
-    try {
-      await paymentWindow.loadURL(paymentUrl)
-      await this.applyAfdianPaymentStyles(paymentWindow)
-      await this.selectAfdianWechatPayment(paymentWindow)
-    } catch (error) {
-      if (!paymentWindow.isDestroyed()) paymentWindow.destroy()
-      if (this.paymentWindow === paymentWindow) this.paymentWindow = null
-      // 页面加载失败时恢复主窗口，确保用户仍能看到错误提示并重试。
-      this.mainWindow?.show()
-      throw error
+      const data = await response.json().catch(() => null)
+      if (!response.ok || !data) {
+        return {
+          success: false,
+          error: response.status === 401 ? '登录已过期，请重新登录' : data?.error || fallback,
+          definitive: response.status === 400 || response.status === 409
+        }
+      }
+      const subscription = data as OfficialSyncSubscription
+      if (subscription.status === 'active') this.syncClient?.resumeAfterSubscription(uid)
+      return { success: true, data: subscription }
+    } catch {
+      return { success: false, error: fallback }
     }
   }
 
   /**
-   * 隐藏爱发电收银台中可修改金额和月份的控件，避免与 ZTools 已选订单信息不一致。
-   * @param paymentWindow 爱发电支付窗口
-   * @returns 样式注入完成后结束；注入失败时仅记录警告并继续支付流程
+   * 通过当前官方账号领取或校验夸克推广条目。
+   * @param uid 设置界面发起操作时所显示的账号。
+   * @param action 要访问的推广操作。
+   * @param payload 校验条目 ID 和校验码。
+   * @returns 服务端返回的数据或可展示的错误。
    */
-  private async applyAfdianPaymentStyles(paymentWindow: BrowserWindow): Promise<void> {
+  private async requestQuarkPromotion<T>(
+    uid: string,
+    action: 'claim' | 'verify',
+    payload?: { id: number; verificationCode: string }
+  ): Promise<QuarkPromotionResult<T>> {
+    const fallback = action === 'claim' ? '领取夸克链接失败' : '校验失败，请重试'
     try {
-      await paymentWindow.webContents.insertCSS(AFDIAN_PAYMENT_HIDE_AMOUNT_CSS)
-    } catch (error) {
-      // 第三方页面样式注入失败不应阻断订单支付，页面仍可正常打开。
-      console.warn('[Afdian Payment] 隐藏金额控件失败，继续使用支付页面:', error)
+      // 登录态可能在界面发起请求前切换，校验账号以免为其他用户领取条目。
+      const config = await this.loadOfficialConfig()
+      if (!config?.token || !uid || config.username !== uid) {
+        return { success: false, error: '登录状态已变更，请重新打开个人中心' }
+      }
+      const endpoint = `${this.syncServerUrlToHttp(config.serverUrl)}/api/quark-promotions/${action}`
+      /**
+       * 使用指定的同一账号令牌发送一次推广请求。
+       * @param token 当前有效的官方账号令牌。
+       * @returns 推广接口返回的 HTTP 响应。
+       */
+      const send = (token: string): Promise<Response> =>
+        fetch(endpoint, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: payload ? JSON.stringify(payload) : undefined,
+          signal: AbortSignal.timeout(15_000)
+        })
+
+      let response = await send(config.token)
+      if (response.status === 401 && config.refreshToken) {
+        const refreshed = await this.refreshOfficialToken(config)
+        if (refreshed?.token) response = await send(refreshed.token)
+      }
+      const data = await response.json().catch(() => null)
+      if (!response.ok || !data) {
+        const message = response.status === 401 ? '登录已过期，请重新登录' : data?.error || fallback
+        return { success: false, error: message }
+      }
+      return { success: true, data }
+    } catch {
+      return { success: false, error: fallback }
     }
   }
 
   /**
-   * 在支付方式异步渲染后选中微信支付，避免用户每次手动切换。
-   * @param paymentWindow 爱发电支付窗口
-   * @returns 脚本提交完成后结束；页面脚本执行失败时仅记录警告
+   * 处理官方 Server 上的 LINUX DO 登录和当前账号的绑定请求。
+   * @param request 本次授权操作及其会话或目标账号。
+   * @returns 授权状态、登录结果或可显示的错误。
    */
-  private async selectAfdianWechatPayment(paymentWindow: BrowserWindow): Promise<void> {
+  private async requestLinuxDOAuth(request: LinuxDOAuthRequest): Promise<LinuxDOAuthResponse> {
+    const unavailable = 'LINUX DO 登录暂时不可用，请稍后重试'
     try {
-      await paymentWindow.webContents.executeJavaScript(AFDIAN_PAYMENT_SELECT_WECHAT_SCRIPT)
-    } catch (error) {
-      // 第三方页面脚本执行失败不阻断支付，保留爱发电默认支付方式。
-      console.warn('[Afdian Payment] 默认选择微信失败，继续使用支付页面:', error)
-    }
-  }
+      const origin = OFFICIAL_SERVER_HTTP_URL
+      if (
+        process.env.ZTOOLS_E2E === '1' &&
+        !['127.0.0.1', 'localhost'].includes(new URL(origin).hostname)
+      ) {
+        return { success: true, enabled: false }
+      }
 
-  /**
-   * 关闭当前爱发电支付窗口，并恢复 ZTools 主窗口。
-   * @returns 无返回值；没有支付窗口时也会确保主窗口恢复显示
-   */
-  private closeAfdianPaymentWindow(): void {
-    const paymentWindow = this.paymentWindow
-    if (paymentWindow && !paymentWindow.isDestroyed()) paymentWindow.destroy()
-    this.paymentWindow = null
-    this.mainWindow?.show()
-    this.mainWindow?.focus()
+      const endpoint = '/api/auth/linuxdo'
+      if (request.action === 'available') {
+        const response = await fetch(origin + endpoint, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(5000)
+        })
+        return {
+          success: response.ok,
+          enabled: response.ok && (await response.json()).enabled === true
+        }
+      }
+
+      const bindFor = 'bindFor' in request ? request.bindFor : undefined
+      let account = bindFor ? await this.loadOfficialConfig() : null
+      // 绑定只能使用发起操作时的账号。
+      if (bindFor && (!account?.token || account.username !== bindFor)) {
+        return { success: false, error: '当前 ZTools 账号已切换，请重新发起绑定' }
+      }
+      const path =
+        request.action === 'start'
+          ? '/init-session'
+          : request.action === 'bind'
+            ? '/bind'
+            : '/status'
+      const body =
+        request.action === 'start'
+          ? { bind: Boolean(bindFor) }
+          : { sessionId: request.sessionId, pollToken: request.pollToken }
+      /**
+       * 发送授权请求，绑定请求可在刷新登录凭据后原样重试。
+       * @param token 本次请求使用的 ZTools 访问令牌。
+       * @returns 官方 Server 的 HTTP 响应。
+       */
+      const send = (token?: string): Promise<Response> => {
+        const headers = new Headers({ 'Content-Type': 'application/json' })
+        if (token) headers.set('Authorization', `Bearer ${token}`)
+        return fetch(origin + endpoint + path, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          signal: AbortSignal.timeout(10000)
+        })
+      }
+      let response = await send(account?.token)
+      if (response.status === 401 && account?.refreshToken) {
+        account = await this.refreshOfficialToken(account)
+        if (account) response = await send(account.token)
+      }
+      const data = (await response.json()) as LinuxDOAuthResponse & { authorizationUrl?: string }
+      if (!response.ok) return { success: false, error: data.error || unavailable }
+      if (request.action !== 'start') return { ...data, success: true }
+
+      // 授权页面由系统浏览器打开，轮询凭证只留在 ZTools。
+      const authorization = new URL(data.authorizationUrl || '')
+      if (
+        authorization.origin !== 'https://connect.linux.do' ||
+        authorization.pathname !== '/oauth2/authorize' ||
+        authorization.username ||
+        authorization.password ||
+        !data.sessionId ||
+        !data.pollToken
+      ) {
+        return { success: false, error: unavailable }
+      }
+      await shell.openExternal(authorization.href)
+      return {
+        success: true,
+        sessionId: data.sessionId,
+        pollToken: data.pollToken,
+        expiresIn: data.expiresIn
+      }
+    } catch {
+      return { success: false, error: unavailable }
+    }
   }
 
   /**

@@ -1,9 +1,19 @@
 import os from 'os'
 import path from 'path'
 import { execSync, fork, spawnSync } from 'child_process'
-import { app, clipboard } from 'electron'
+import { app, clipboard, screen } from 'electron'
 import macZToolsNative from '../../../../resources/lib/mac/ztools_native.node?asset'
 import winZToolsNative from '../../../../resources/lib/win/ztools_native.node?asset'
+import globalInputManager from '../globalInputManager.js'
+
+// 原生日志默认关闭：只有设置里的调试控制台开启时才向临时目录写入日志
+// （NativeLogger.setEnabled 联动）。必须在下方 require 原生模块之前设置——
+// 原生模块加载时会立即读取该环境变量并写会话起始行；off 时起始行被过滤、
+// 日志文件懒创建，临时目录不会出现 ztools-native.log。
+// 用户已显式设置 ZTOOLS_LOG_LEVEL 时尊重其取值（排障后门）。
+if (!process.env.ZTOOLS_LOG_LEVEL) {
+  process.env.ZTOOLS_LOG_LEVEL = 'off'
+}
 
 // 根据平台加载对应的原生模块
 // 注意：?asset 导入是 Vite 构建期转换，只能做静态导入（得到路径字符串）
@@ -74,6 +84,8 @@ export interface ScreenCaptureOptions {
    * 默认 true：框选/点选完成即出图；传 false 才进入编辑态。
    */
   autoConfirm?: boolean
+  /** Windows / macOS 是否允许复用桌面预抓取帧，默认允许。 */
+  usePrimedFrame?: boolean
 }
 
 /** 区域截图结果 */
@@ -81,9 +93,9 @@ export interface ScreenCaptureResult {
   success: boolean
   width?: number
   height?: number
-  /** 截图左上角 x 坐标（成功时，macOS 暂不支持） */
+  /** 截图左上角 x 坐标（成功时，屏幕全局逻辑坐标） */
   x?: number
-  /** 截图左上角 y 坐标（成功时，macOS 暂不支持） */
+  /** 截图左上角 y 坐标（成功时，屏幕全局逻辑坐标） */
   y?: number
   /** 截图 PNG 的 base64（成功时） */
   base64?: string
@@ -113,6 +125,14 @@ interface NativeAddon {
   stopWindowMonitor: () => void
   getActiveWindow: () => ActiveWindowResult | null
   activateWindow: (identifier: string | number) => boolean
+  activateOwnWindow: (hwnd: Buffer, show?: () => void) => boolean
+  restoreForegroundWindow: (hwnd: number, pid: number) => boolean
+  setNativeWindowAcrylic?: (hwnd: Buffer, dark: boolean) => boolean
+  setNativeWindowFrameChanged?: (hwnd: Buffer) => boolean
+  setNativeWindowRoundedCorners?: (hwnd: Buffer) => boolean
+  setNativeWindowRevealMask?: (hwnd: Buffer, masked: boolean) => boolean
+  hideNativeWindowForScreenshot?: (hwnd: Buffer, hide: () => void) => boolean
+  useAppKitWindowCornerMask?: () => boolean
   simulatePaste: () => boolean
   simulateKeyboardTap: (key: string, ...modifiers: string[]) => boolean
   ensureOptimizedShortcutListener: (
@@ -180,12 +200,42 @@ interface NativeAddon {
    * - macOS: 使用模拟复制方法（Cmd+C）
    * 自动暂停 clipboardMonitor，防止误触发监听
    */
-  getSelectedContent: () => Array<
+  getSelectedContent: (
+    details?: SelectedContentDiagnostics
+  ) => Array<
     | { type: 'text'; data: string }
     | { type: 'file'; data: string[] }
     | { type: 'image'; data: string }
   >
+  getSelectedContentAsync?: (
+    details?: SelectedContentDiagnostics
+  ) => Promise<ReturnType<NativeAddon['getSelectedContent']>>
+  areModifierKeysPressed?: () => boolean
   launchCuiShell: (shell: string, workingDirectory: string) => boolean
+  /** Provider 桥接：注册 JS 分发函数（原生线程经此反向调用 JS，如截图翻译的 OCR/翻译） */
+  startProviderBridge?: (dispatcher: (type: string, inputJson: string, seq: number) => void) => void
+  /** Provider 桥接：停止并让等待中的原生调用立即失败 */
+  stopProviderBridge?: () => void
+  /** Provider 桥接：按 seq 回传成功结果（JSON 字符串） */
+  resolveProviderBridge?: (seq: number, resultJson: string) => void
+  /** Provider 桥接：按 seq 回传失败 */
+  rejectProviderBridge?: (seq: number, error: string) => void
+  /** Provider 桥接：查询是否就绪 */
+  isProviderBridgeReady?: () => boolean
+  /** 原生日志：设置输出等级（trace/debug/info/warn/error/off） */
+  setLogLevel?: (level: string) => void
+  /** 原生日志：查询当前输出等级 */
+  getLogLevel?: () => string
+}
+
+/**
+ * 为受影响的 macOS Electron 运行时启用 AppKit 原生窗口圆角。
+ * @returns AppKit 遮罩已在当前进程启用时返回 true。
+ */
+export function useAppKitWindowCornerMask(): boolean {
+  // 私有方法仅在验证过的版本上启用，较旧的原生模块也可以正常启动。
+  if (platform !== 'darwin' || process.versions.electron !== '35.0.0-alpha.2') return false
+  return (addon as NativeAddon | null)?.useAppKitWindowCornerMask?.() ?? false
 }
 
 interface WindowInfo {
@@ -228,6 +278,12 @@ interface ActiveWindowResult {
   hwnd?: number
   isFullscreen?: boolean
   error?: string
+}
+
+export interface SelectedContentDiagnostics {
+  status?: string
+  changeCountBefore?: number
+  changeCountAfter?: number
 }
 
 interface ClipboardFile {
@@ -435,6 +491,98 @@ export class WindowMonitor {
  */
 export class WindowManager {
   /**
+   * 读取快捷键的选区，macOS 在后台等待剪贴板写入。
+   * @param details 可选的诊断信息接收对象。
+   * @returns 取得选区后解析为内容数组的 Promise。
+   */
+  static async captureSelectedContent(
+    details?: SelectedContentDiagnostics
+  ): Promise<ReturnType<NativeAddon['getSelectedContent']>> {
+    // 旧版原生模块以及其他平台沿用既有取词路径。
+    const native = addon as NativeAddon | null
+    if (platform === 'darwin' && native?.getSelectedContentAsync) {
+      return native.getSelectedContentAsync(details)
+    }
+    return WindowManager.getSelectedContent(details)
+  }
+
+  /**
+   * 读取 macOS 当前会话的修饰键状态，旧版原生模块由调用方回退。
+   * @returns 是否仍有修饰键按下，系统键态不可用时为 undefined。
+   */
+  static areModifierKeysPressed(): boolean | undefined {
+    // Windows 和 Linux 继续使用现有键盘监听。
+    if (platform !== 'darwin') return undefined
+    return (addon as NativeAddon | null)?.areModifierKeysPressed?.()
+  }
+
+  /**
+   * 为 Electron 窗口应用 Windows 原生亚克力。
+   * @param hwnd Electron 返回的原生窗口句柄。
+   * @param dark 是否使用暗色主题。
+   * @returns 原生调用成功时返回 true；旧版模块或失败时返回 false。
+   */
+  static setNativeWindowAcrylic(hwnd: Buffer, dark: boolean): boolean {
+    // 兼容未包含新入口的旧二进制，由窗口层决定如何回退。
+    if (platform !== 'win32' || typeof addon?.setNativeWindowAcrylic !== 'function') return false
+    try {
+      return (addon as NativeAddon).setNativeWindowAcrylic?.(hwnd, dark) === true
+    } catch (error) {
+      console.warn('[NativeWindowManager] 应用 Windows 原生亚克力失败:', error)
+      return false
+    }
+  }
+
+  /**
+   * 请求 Windows 刷新窗口边框和客户区，不调整窗口位置或焦点。
+   * @param hwnd Electron 返回的原生窗口句柄。
+   * @returns 原生调用成功时返回 true；旧版模块或失败时返回 false。
+   */
+  static setNativeWindowFrameChanged(hwnd: Buffer): boolean {
+    // 旧版二进制不提供刷新入口，仍可保留已启用的 Accent。
+    if (platform !== 'win32') return false
+    try {
+      return (addon as NativeAddon | null)?.setNativeWindowFrameChanged?.(hwnd) === true
+    } catch (error) {
+      console.warn('[NativeWindowManager] 刷新 Windows 原生窗口边框失败:', error)
+      return false
+    }
+  }
+
+  /**
+   * 为窗口指定 Win11 原生圆角，不禁用窗口过渡。
+   * @param hwnd Electron 返回的原生窗口句柄。
+   * @returns DWM 接受设置时返回 true，否则返回 false。
+   */
+  static setNativeWindowRoundedCorners(hwnd: Buffer): boolean {
+    if (platform !== 'win32') return false
+    return (addon as NativeAddon | null)?.setNativeWindowRoundedCorners?.(hwnd) === true
+  }
+
+  /**
+   * 临时遮住 Windows 搜索宿主，解除时恢复普通窗口样式。
+   * @param hwnd Electron 返回的宿主窗口句柄。
+   * @param masked 是否遮住画面。
+   * @returns 原生窗口样式切换成功时为 true。
+   */
+  static setNativeWindowRevealMask(hwnd: Buffer, masked: boolean): boolean {
+    return (addon as NativeAddon | null)?.setNativeWindowRevealMask?.(hwnd, masked) === true
+  }
+
+  /**
+   * 临时停用 Windows 窗口过渡，在截图前同步隐藏并等待桌面合成。
+   * @param hwnd Electron 返回的宿主窗口句柄。
+   * @param hide 用于同步 Electron 窗口状态和值变更事件的隐藏操作。
+   * @returns 隐藏且合成同步成功时为 true，缺少原生入口时为 false。
+   * @throws 隐藏操作抛出的异常。
+   */
+  static hideNativeWindowForScreenshot(hwnd: Buffer, hide: () => void): boolean {
+    // 由调用方决定在旧版二进制或 DWM 不可用时如何回退。
+    if (platform !== 'win32') return false
+    return (addon as NativeAddon | null)?.hideNativeWindowForScreenshot?.(hwnd, hide) === true
+  }
+
+  /**
    * 获取当前激活的窗口信息
    * @returns 窗口信息对象
    * - macOS: { app, bundleId, pid, x, y, width, height, isFullscreen }
@@ -502,6 +650,26 @@ export class WindowManager {
       }
     }
     return (addon as NativeAddon).activateWindow(identifier)
+  }
+
+  /**
+   * 激活 Windows 本进程的指定窗口，首次激活可在附加输入队列后同步显示。
+   * @param hwnd Electron 返回的窗口句柄。
+   * @param show 首次显示时要同步执行的回调，补激活时省略。
+   * @returns 该窗口成为 Win32 前台窗口时为 true。
+   */
+  static activateOwnWindow(hwnd: Buffer, show?: () => void): boolean {
+    return (addon as NativeAddon).activateOwnWindow(hwnd, show)
+  }
+
+  /**
+   * 将 Windows 前台交还给原窗口，让应用恢复自己的控件焦点。
+   * @param hwnd 原窗口句柄。
+   * @param pid 捕获时拥有该窗口的进程 ID。
+   * @returns 原窗口已在前台或 Windows 接受切换请求时为 true。
+   */
+  static restoreForegroundWindow(hwnd: number, pid: number): boolean {
+    return (addon as NativeAddon).restoreForegroundWindow(hwnd, pid)
   }
 
   /**
@@ -749,6 +917,7 @@ export class WindowManager {
    *
    * 在模拟复制时会自动暂停内部的 clipboardMonitor，防止误触发监听自身发起的事件
    *
+   * @param details macOS 可选的诊断对象，用于返回失败阶段和剪贴板计数。
    * @returns {Array<{type: string, data: any}>} 选中内容数组
    * - type: 'text' | 'file' | 'image'
    * - data: 根据类型不同：
@@ -772,7 +941,9 @@ export class WindowManager {
    *   }
    * });
    */
-  static getSelectedContent(): Array<
+  static getSelectedContent(
+    details?: SelectedContentDiagnostics
+  ): Array<
     | { type: 'text'; data: string }
     | { type: 'file'; data: string[] }
     | { type: 'image'; data: string }
@@ -780,7 +951,10 @@ export class WindowManager {
     if (platform === 'linux') {
       return []
     }
-    return (addon as NativeAddon).getSelectedContent()
+    // 诊断信息由 macOS 取词接口填充，Windows 继续沿用无参调用。
+    return platform === 'darwin'
+      ? (addon as NativeAddon).getSelectedContent(details)
+      : (addon as NativeAddon).getSelectedContent()
   }
 }
 
@@ -789,9 +963,27 @@ export class WindowManager {
  */
 export type MouseMonitorResult = { shouldBlock?: boolean } | void
 
+// uiohook 鼠标按键编号：1=左，2=右，3=中，4=后退，5=前进。
+const UIOHOOK_MOUSE_BUTTONS: Record<MouseButtonType, number> = {
+  middle: 3,
+  right: 2,
+  back: 4,
+  forward: 5
+}
+
+// 超级面板在 Linux 下通过该消费者身份共享 uiohook 全局鼠标监听。
+const MOUSE_MONITOR_CONSUMER = 'super-panel-mouse-monitor'
+
 export class MouseMonitor {
-  private static _callback: (() => MouseMonitorResult) | null = null
+  private static _callback: ((cursor?: { x: number; y: number }) => MouseMonitorResult) | null =
+    null
   private static _isMonitoring = false
+  private static _linuxButtonNumber = 0
+  private static _linuxLongPressMs = 0
+  private static _linuxTimer: NodeJS.Timeout | null = null
+  private static _linuxPressActive = false
+  // Linux 下记录按压位置，供触发时定位面板（screen.getCursorScreenPoint 可能失真）。
+  private static _linuxPoint: { x: number; y: number } | null = null
 
   /**
    * 启动鼠标监控
@@ -800,14 +992,14 @@ export class MouseMonitor {
    *   - 0: 监听点击（mouseUp 时触发）
    *   - >0: 监听长按（按住达到该时长后触发）
    *   - 注意：'right' 只支持长按（longPressMs 必须 > 0）
-   * @param callback - 鼠标事件回调函数
+   * @param callback - 鼠标事件回调函数；Linux 下会收到触发位置坐标
    * - 返回值: 无返回值或 { shouldBlock?: boolean }
    *   - shouldBlock: true 时 C++ 侧拦截原始鼠标事件，不传递给目标窗口
    */
   static start(
     buttonType: MouseButtonType,
     longPressMs: number,
-    callback: () => MouseMonitorResult
+    callback: (cursor?: { x: number; y: number }) => MouseMonitorResult
   ): void {
     if (MouseMonitor._isMonitoring) {
       throw new Error('Mouse monitor is already running')
@@ -833,6 +1025,8 @@ export class MouseMonitor {
     MouseMonitor._callback = callback
     MouseMonitor._isMonitoring = true
     if (platform === 'linux') {
+      // Linux 无原生 addon，改用 uiohook 全局鼠标事件实现按压/长按触发。
+      MouseMonitor.startLinuxMonitor(buttonType, longPressMs)
       return
     }
     ;(addon as NativeAddon).startMouseMonitor(buttonType, longPressMs, () => {
@@ -843,6 +1037,118 @@ export class MouseMonitor {
   }
 
   /**
+   * 在 Linux 下用 uiohook 全局鼠标事件实现触发。
+   * 长按模式到达阈值即触发；点击模式在抬起时触发一次。
+   * @param buttonType 触发按钮类型。
+   * @param longPressMs 长按阈值，0 表示点击触发。
+   * @returns 无返回值。
+   */
+  private static startLinuxMonitor(buttonType: MouseButtonType, longPressMs: number): void {
+    MouseMonitor._linuxButtonNumber = UIOHOOK_MOUSE_BUTTONS[buttonType]
+    MouseMonitor._linuxLongPressMs = longPressMs
+    MouseMonitor._linuxPressActive = false
+
+    globalInputManager.on(MOUSE_MONITOR_CONSUMER, 'mousedown', (event) => {
+      if (Number(event.button) !== MouseMonitor._linuxButtonNumber) return
+      // 记录按压位置：uiohook 坐标为屏幕像素，与 Electron 在 scale=1 时一致。
+      MouseMonitor._linuxPoint = { x: event.x, y: event.y }
+      // 上一次抬起事件可能丢失：清理残留长按计时后按新的按压处理。
+      if (MouseMonitor._linuxPressActive && MouseMonitor._linuxTimer) {
+        clearTimeout(MouseMonitor._linuxTimer)
+        MouseMonitor._linuxTimer = null
+      }
+      MouseMonitor._linuxPressActive = true
+
+      if (MouseMonitor._linuxLongPressMs > 0) {
+        MouseMonitor._linuxTimer = setTimeout(() => {
+          MouseMonitor._linuxTimer = null
+          MouseMonitor.fireLinuxTrigger()
+        }, MouseMonitor._linuxLongPressMs)
+      }
+    })
+
+    globalInputManager.on(MOUSE_MONITOR_CONSUMER, 'mouseup', (event) => {
+      if (Number(event.button) !== MouseMonitor._linuxButtonNumber) return
+      const pressed = MouseMonitor._linuxPressActive
+      MouseMonitor._linuxPressActive = false
+
+      // 长按未达阈值就松开：取消本次触发。
+      if (MouseMonitor._linuxTimer) {
+        clearTimeout(MouseMonitor._linuxTimer)
+        MouseMonitor._linuxTimer = null
+        return
+      }
+
+      // 点击模式：抬起时触发一次。
+      if (MouseMonitor._linuxLongPressMs <= 0 && pressed) {
+        MouseMonitor.fireLinuxTrigger()
+      }
+    })
+
+    globalInputManager.acquire(MOUSE_MONITOR_CONSUMER)
+    console.log(`[MouseMonitor] Linux 全局鼠标监听已启动: ${buttonType}, ${longPressMs}ms`)
+  }
+
+  /**
+   * 释放 Linux 全局鼠标监听并清理按压状态。
+   * @returns 无返回值。
+   */
+  private static stopLinuxMonitor(): void {
+    if (MouseMonitor._linuxTimer) {
+      clearTimeout(MouseMonitor._linuxTimer)
+      MouseMonitor._linuxTimer = null
+    }
+    MouseMonitor._linuxPressActive = false
+    MouseMonitor._linuxPoint = null
+    globalInputManager.release(MOUSE_MONITOR_CONSUMER)
+  }
+
+  /**
+   * 将 uiohook 的物理像素坐标换算为 Electron 的 DIP 坐标。
+   * @param point uiohook 提供的 X11 屏幕物理像素坐标。
+   * @returns 与窗口 setPosition 坐标系一致的 DIP 坐标。
+   */
+  private static toDipPoint(point: { x: number; y: number }): { x: number; y: number } {
+    // 按物理矩形匹配所在显示器，再用其缩放因子还原 DIP。
+    for (const display of screen.getAllDisplays()) {
+      const scale = display.scaleFactor || 1
+      const originX = display.bounds.x * scale
+      const originY = display.bounds.y * scale
+      const width = display.bounds.width * scale
+      const height = display.bounds.height * scale
+      if (
+        point.x >= originX &&
+        point.x < originX + width &&
+        point.y >= originY &&
+        point.y < originY + height
+      ) {
+        return {
+          x: display.bounds.x + Math.round((point.x - originX) / scale),
+          y: display.bounds.y + Math.round((point.y - originY) / scale)
+        }
+      }
+    }
+
+    // 未命中任何显示器时按主屏缩放换算，保证仍落在可视范围。
+    const scale = screen.getPrimaryDisplay().scaleFactor || 1
+    return { x: Math.round(point.x / scale), y: Math.round(point.y / scale) }
+  }
+
+  /**
+   * 触发已注册的鼠标回调。Linux 无法拦截原始事件，故忽略 shouldBlock 返回值。
+   * @returns 无返回值。
+   */
+  private static fireLinuxTrigger(): void {
+    try {
+      // 携带换算为 DIP 的按压坐标，主进程据此把面板放到光标处。
+      const point = MouseMonitor._linuxPoint
+      MouseMonitor._callback?.(point ? MouseMonitor.toDipPoint(point) : undefined)
+    } catch (error) {
+      console.error('[MouseMonitor] Linux 鼠标回调执行失败:', error)
+    }
+  }
+
+  /**
    * 停止鼠标监控
    */
   static stop(): void {
@@ -850,7 +1156,9 @@ export class MouseMonitor {
       return
     }
 
-    if (platform !== 'linux') {
+    if (platform === 'linux') {
+      MouseMonitor.stopLinuxMonitor()
+    } else {
       ;(addon as NativeAddon).stopMouseMonitor()
     }
     MouseMonitor._isMonitoring = false
@@ -946,15 +1254,15 @@ export class OptimizedShortcutManager {
 }
 
 /**
- * 区域截图类
+ * 区域截图类（Windows/macOS 原生实现；Linux 无原生模块）
  */
 export class ScreenCapture {
   /**
-   * 预抓取当前虚拟屏幕帧
+   * 预抓取当前虚拟屏幕帧（2 秒 TTL，start 时命中即用）
    */
   static prime(): boolean {
-    if (platform === 'darwin') {
-      throw new Error('ScreenCapture is not yet supported on macOS')
+    if (platform === 'linux') {
+      throw new Error('ScreenCapture is not supported on Linux')
     }
 
     return (addon as NativeAddon).primeScreenshotFrame()
@@ -963,30 +1271,28 @@ export class ScreenCapture {
   /**
    * 启动区域截图
    * @param options 截图选项；直接传函数时按旧签名 start(callback) 处理
-   *   - autoConfirm: 选区确定后直接出图，跳过编辑态（工具栏/标注），默认 true
+   *   - autoConfirm: 选区确定后直接出图，跳过编辑态（工具栏/标注/翻译），默认 true
    * @param callback 截图完成时的回调函数
    * - 参数: { success: boolean, width?: number, height?: number, x?: number, y?: number, base64?: string }
    * - success: 是否成功截图
    * - width: 截图宽度（成功时）
    * - height: 截图高度（成功时）
-   * - x: 截图左上角 x 坐标（成功时，macOS 暂不支持）
-   * - y: 截图左上角 y 坐标（成功时，macOS 暂不支持）
+   * - x/y: 截图左上角坐标（成功时，屏幕全局逻辑坐标）
    * - base64: 截图 PNG 的 base64（成功时）
    *
    * @example
    * // 默认：框选/点选完成即出图，不再二次编辑
    * ScreenCapture.start((result) => { ... });
    *
-   * // 进入编辑态：选区确定后停留在工具栏，可标注/调整
+   * // 进入编辑态：选区确定后停留在工具栏，可标注/调整/翻译
    * ScreenCapture.start({ autoConfirm: false }, (result) => { ... });
    */
   static start(
     options: ScreenCaptureOptions | ((result: ScreenCaptureResult) => void),
     callback?: (result: ScreenCaptureResult) => void
   ): void {
-    if (platform === 'darwin') {
-      // macOS 暂不支持
-      throw new Error('ScreenCapture is not yet supported on macOS')
+    if (platform === 'linux') {
+      throw new Error('ScreenCapture is not supported on Linux')
     }
 
     // 兼容旧签名 start(callback)
@@ -1403,6 +1709,94 @@ export class CuiProcess {
       console.error('[CuiProcess] Failed to launch Cmd:', err)
       return false
     }
+  }
+}
+
+/**
+ * Provider 桥接：让原生层（任意 native 线程上的 C++ 代码）反向调用 JS 侧注册的方法。
+ *
+ * 典型用法（主进程把 provider 能力交给原生业务，如 Windows 截图工具栏「翻译」按钮）：
+ *   ProviderBridge.start(async (type, input) => providerManager.invoke(type, input))
+ * 返回值 / 抛错信息会 JSON 序列化后回传给发起调用的原生线程。
+ * 旧版原生模块无此能力时 start 会抛错，调用方需自行捕获降级。
+ */
+export class ProviderBridge {
+  /**
+   * 启动桥接，注册 JS 侧 handler。重复启动会抛错；stop 之后可重新 start。
+   * @param handler (type, input) => Promise 结果；input 为原生传入 JSON 的解析值
+   */
+  static start(handler: (type: string, input: unknown) => unknown): void {
+    if (typeof handler !== 'function') {
+      throw new TypeError('ProviderBridge.start requires a handler function')
+    }
+    const native = addon as NativeAddon
+    if (platform === 'linux' || !native || typeof native.startProviderBridge !== 'function') {
+      throw new Error('ProviderBridge is not supported by the current native module')
+    }
+    native.startProviderBridge((type, inputJson, seq) => {
+      Promise.resolve()
+        .then(() => handler(type, safeParseBridgeJson(inputJson)))
+        .then((result) => {
+          native.resolveProviderBridge?.(seq, JSON.stringify(result === undefined ? null : result))
+        })
+        .catch((err: unknown) => {
+          native.rejectProviderBridge?.(seq, err instanceof Error ? err.message : String(err))
+        })
+    })
+  }
+
+  /** 停止桥接；等待中的原生调用立即收到 "provider bridge stopped" 错误 */
+  static stop(): void {
+    ;(addon as NativeAddon).stopProviderBridge?.()
+  }
+
+  /** 桥接是否已 start 且未 stop */
+  static isReady(): boolean {
+    return Boolean((addon as NativeAddon).isProviderBridgeReady?.())
+  }
+}
+
+/** 桥接入参 JSON 解析：原生侧保证为合法 JSON，异常时兜底空对象避免分发器崩溃 */
+function safeParseBridgeJson(inputJson: string): unknown {
+  try {
+    return JSON.parse(inputJson)
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * 原生层日志控制类
+ *
+ * 原生日志写入系统临时目录（ztools-native.log，10MB 轮转），默认关闭
+ * （见本文件顶部的 ZTOOLS_LOG_LEVEL 默认值），仅当设置里的调试控制台开启时
+ * 由 NativeLogger.setEnabled(true) 打开，关闭调试控制台时停止写入。
+ * 只影响原生层自己的日志，与 JS 侧 logCollector 的调试输出互不干扰。
+ * Linux 无原生模块、旧版二进制无日志导出时，所有方法安全降级为 no-op。
+ */
+export class NativeLogger {
+  /**
+   * 调试控制台开关联动入口：开启时以 debug 等级写入临时目录，关闭时停止写入
+   * @param enabled 调试控制台是否开启
+   */
+  static setEnabled(enabled: boolean): void {
+    NativeLogger.setLevel(enabled ? 'debug' : 'off')
+  }
+
+  /**
+   * 设置原生日志输出等级
+   * @param level 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'off'
+   */
+  static setLevel(level: string): void {
+    ;(addon as NativeAddon | null)?.setLogLevel?.(level)
+  }
+
+  /**
+   * 查询原生日志当前输出等级
+   * @returns 等级字符串；原生模块不可用或无日志导出时返回 'off'
+   */
+  static getLevel(): string {
+    return (addon as NativeAddon | null)?.getLogLevel?.() ?? 'off'
   }
 }
 

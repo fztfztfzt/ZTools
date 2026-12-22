@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useToast } from '@/components'
+import { useAccountProfile } from '@/composables'
+import WeChatPaymentDialog from '@/components/common/WeChatPaymentDialog.vue'
 import { GITHUB_LATEST_RELEASE_URL, GITHUB_REPOSITORY_URL } from '@shared/updateSource'
 
 const { info, error, confirm } = useToast()
+const router = useRouter()
+const { state: account, refresh: refreshAccount } = useAccountProfile()
+const supportUid = ref('')
 
 const appVersion = ref('')
+const electronVersion = ref('')
 const isCheckingUpdate = ref(false)
 const autoCheckUpdate = ref(true)
 const receiveBetaUpdates = ref(false)
@@ -16,6 +23,7 @@ const showBetaUpdateOption = computed(
 )
 
 onMounted(async () => {
+  void loadElectronVersion()
   await getAppVersion()
   await loadAutoCheckSetting()
   window.addEventListener('click', closeUpdateOptions)
@@ -33,6 +41,20 @@ async function getAppVersion(): Promise<void> {
   } catch (err) {
     console.error('获取版本失败:', err)
     appVersion.value = '未知'
+  }
+}
+
+/**
+ * 读取当前宿主的 Electron 版本，用于关于页的技术标签。
+ * @returns 版本读取结束后的 Promise。
+ */
+async function loadElectronVersion(): Promise<void> {
+  try {
+    // 使用主进程报告的运行时版本，兼容不同平台和构建配置。
+    const versions = await window.ztools.internal.getSystemVersions()
+    electronVersion.value = versions.electron ?? ''
+  } catch (err) {
+    console.error('获取 Electron 版本失败:', err)
   }
 }
 
@@ -79,8 +101,18 @@ function openGithub(): void {
   window.ztools.shellOpenExternal(GITHUB_REPOSITORY_URL)
 }
 
-function openSponsor(): void {
-  window.ztools.shellOpenExternal('https://afdian.com/a/ZTools')
+/**
+ * 为当前官方账号打开微信赞助，未登录时进入个人中心。
+ * @returns 赞助入口打开后结束的 Promise。
+ */
+async function openSponsor(): Promise<void> {
+  await refreshAccount()
+  if (!account.loggedIn || !account.uid) {
+    info('请先登录 ZTools 账号')
+    await router.push({ name: 'Account' })
+    return
+  }
+  supportUid.value = account.uid
 }
 
 async function loadAutoCheckSetting(): Promise<void> {
@@ -143,12 +175,12 @@ function handleUpdateOptionsKeydown(event: KeyboardEvent): void {
  */
 async function handleReceiveBetaUpdatesChange(): Promise<void> {
   try {
-    // 与自动检查更新共用设备级设置，确保主进程心跳和手动检查读取同一状态。
+    // 与自动检查更新共用设备级设置，确保自动和手动检查读取同一状态。
     const data = (await window.ztools.internal.dbGet('settings-general')) || {}
     data.receiveBetaUpdates = receiveBetaUpdates.value
     await window.ztools.internal.dbPut('settings-general', data)
 
-    // 开启订阅后立即检查，避免用户等待下一次半小时心跳。
+    // 开启订阅后立即检查，避免用户等待下一次定时检查。
     if (receiveBetaUpdates.value && autoCheckUpdate.value) {
       await window.ztools.internal.updaterCheckUpdate()
     }
@@ -342,7 +374,9 @@ async function handleReceiveBetaUpdatesChange(): Promise<void> {
 
       <!-- 核心技术 -->
       <div class="about-techs">
-        <span class="tech-tag">Electron 41</span>
+        <span class="tech-tag">{{
+          electronVersion ? `Electron ${electronVersion}` : 'Electron'
+        }}</span>
         <span class="tech-tag">Vue 3</span>
         <span class="tech-tag">TypeScript</span>
         <span class="tech-tag">LMDB</span>
@@ -426,6 +460,13 @@ async function handleReceiveBetaUpdatesChange(): Promise<void> {
       </div>
     </div>
   </div>
+  <WeChatPaymentDialog
+    v-if="supportUid && supportUid === account.uid"
+    :key="supportUid"
+    :uid="supportUid"
+    kind="support"
+    @close="supportUid = ''"
+  />
 </template>
 
 <style scoped>

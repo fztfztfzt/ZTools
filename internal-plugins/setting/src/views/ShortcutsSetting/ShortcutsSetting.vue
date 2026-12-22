@@ -7,22 +7,17 @@ import type {
   ShortcutsSettingAliasCommandOption,
   ShortcutsSettingAliasDialogState,
   ShortcutsSettingAliasDraftTarget,
-  ShortcutsSettingCommandCmdType,
   ShortcutsSettingJumpFunction,
   ShortcutsSettingShortcutTargetOption,
   ShortcutsSettingTab
 } from '@/views/ShortcutsSetting/ShortcutsSetting'
-import { buildShortcutTargetValue } from '@/views/ShortcutsSetting/ShortcutsSetting'
 import {
-  COMMAND_ALIASES_KEY,
-  DIRECT_APP_ALIAS_GROUP_KEY,
-  DIRECT_APP_ALIAS_GROUP_TITLE,
-  LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
-  LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
-  getCommandId as _getCommandId,
-  normalizeCommandAliases
-} from '@shared/commandShared'
+  buildShortcutTargetValue,
+  loadCommandTargetOptions
+} from '@/views/ShortcutsSetting/ShortcutsSetting'
+import { COMMAND_ALIASES_KEY, normalizeCommandAliases } from '@shared/commandShared'
 import type { CommandAliasEntry, CommandAliasStore } from '@shared/commandShared'
+import { formatShortcutForDisplay } from '@shared/shortcut'
 import AliasMappingDialog from './components/AliasMappingDialog.vue'
 
 const { success, error, warning, confirm } = useToast()
@@ -179,6 +174,18 @@ const filteredShortcuts = computed(() =>
   ])
 )
 
+/**
+ * 将快捷键转换为当前平台的用户可读文本。
+ * @param shortcut 内部存储格式的快捷键字符串。
+ * @returns 当前平台对应的显示文本。
+ */
+function displayShortcut(shortcut: string): string {
+  return formatShortcutForDisplay(
+    shortcut,
+    isWindows.value ? 'win32' : isMac.value ? 'darwin' : 'linux'
+  )
+}
+
 const aliasTargetMap = computed(
   () => new Map(aliasTargetOptions.value.map((target) => [target.commandId, target]))
 )
@@ -232,26 +239,6 @@ const showDetailPanel = computed(() => showShortcutEditor.value || showAliasEdit
 const showEditor = ref(false)
 const editingShortcut = ref<GlobalShortcut | null>(null)
 const prefillTarget = ref('')
-
-function getCommandId(command: {
-  name: string
-  path?: string
-  type: 'plugin' | 'direct'
-  subType?: 'app' | 'system-setting' | 'local-shortcut'
-  featureCode?: string
-  cmdType?: 'text' | 'window'
-  pluginName?: string
-}): string {
-  return _getCommandId({
-    type: command.type,
-    subType: command.subType,
-    path: command.path,
-    pluginName: command.pluginName,
-    featureCode: command.featureCode,
-    name: command.name,
-    cmdType: command.cmdType
-  })
-}
 
 function getAliasTargetLabel(target: ShortcutsSettingAliasCommandOption | null): string {
   if (!target) return '目标已失效'
@@ -390,149 +377,7 @@ async function loadAliasMappings(): Promise<void> {
 
 async function loadAliasTargets(): Promise<void> {
   try {
-    const result = await window.ztools.internal.getCommands()
-    const pluginMap = new Map((result.plugins || []).map((plugin: any) => [plugin.name, plugin]))
-    const targetMap = new Map<string, ShortcutsSettingAliasCommandOption>()
-
-    const addTarget = (target: ShortcutsSettingAliasCommandOption): void => {
-      targetMap.set(target.commandId, target)
-    }
-
-    const addPluginTarget = (command: any, cmdType: ShortcutsSettingCommandCmdType): void => {
-      if (command.type !== 'plugin') return
-      if (!command.pluginName || !command.featureCode || !command.name) return
-
-      const plugin = pluginMap.get(command.pluginName)
-      const pluginTitle = command.pluginTitle || plugin?.title || command.pluginName
-      const commandId = getCommandId({
-        type: 'plugin',
-        path: command.path,
-        pluginName: command.pluginName,
-        featureCode: command.featureCode,
-        name: command.name,
-        cmdType
-      })
-
-      addTarget({
-        commandId,
-        type: 'plugin',
-        path: command.path,
-        groupKey: command.pluginName,
-        groupTitle: pluginTitle,
-        featureCode: command.featureCode,
-        subtitle: command.featureCode,
-        pluginName: command.pluginName,
-        pluginTitle,
-        cmdName: command.name,
-        cmdType,
-        icon: command.icon || plugin?.logo,
-        label: `${pluginTitle} / ${command.name}`
-      })
-    }
-
-    const addDirectAppTarget = (command: any): void => {
-      if (
-        command.type !== 'direct' ||
-        command.subType !== 'app' ||
-        !command.path ||
-        !command.name
-      ) {
-        return
-      }
-
-      const commandId = getCommandId({
-        type: 'direct',
-        subType: 'app',
-        path: command.path,
-        name: command.name,
-        cmdType: 'text'
-      })
-
-      addTarget({
-        commandId,
-        type: 'direct',
-        subType: 'app',
-        path: command.path,
-        groupKey: DIRECT_APP_ALIAS_GROUP_KEY,
-        groupTitle: DIRECT_APP_ALIAS_GROUP_TITLE,
-        featureCode: command.path,
-        subtitle: command.path,
-        pluginName: DIRECT_APP_ALIAS_GROUP_KEY,
-        pluginTitle: DIRECT_APP_ALIAS_GROUP_TITLE,
-        cmdName: command.name,
-        cmdType: 'text',
-        icon: command.icon,
-        label: `${DIRECT_APP_ALIAS_GROUP_TITLE} / ${command.name}`
-      })
-    }
-
-    const addLocalShortcutTarget = (command: any): void => {
-      if (
-        command.type !== 'direct' ||
-        command.subType !== 'local-shortcut' ||
-        !command.path ||
-        !command.name
-      ) {
-        return
-      }
-
-      const commandId = getCommandId({
-        type: 'direct',
-        subType: 'local-shortcut',
-        path: command.path,
-        name: command.name,
-        cmdType: 'text'
-      })
-
-      addTarget({
-        commandId,
-        type: 'direct',
-        subType: 'local-shortcut',
-        path: command.path,
-        groupKey: LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
-        groupTitle: LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
-        featureCode: command.path,
-        subtitle: command.path,
-        pluginName: LOCAL_SHORTCUT_ALIAS_GROUP_KEY,
-        pluginTitle: LOCAL_SHORTCUT_ALIAS_GROUP_TITLE,
-        cmdName: command.name,
-        cmdType: 'text',
-        icon: command.icon,
-        label: `${LOCAL_SHORTCUT_ALIAS_GROUP_TITLE} / ${command.name}`
-      })
-    }
-
-    for (const command of result.commands || []) {
-      if (command.type === 'direct' && command.subType === 'app') {
-        addDirectAppTarget(command)
-        continue
-      }
-
-      if (command.type === 'direct' && command.subType === 'local-shortcut') {
-        addLocalShortcutTarget(command)
-        continue
-      }
-
-      if (command.cmdType === 'text') {
-        addPluginTarget(command, 'text')
-      }
-    }
-
-    for (const command of result.regexCommands || []) {
-      if (
-        command.cmdType === 'regex' ||
-        command.cmdType === 'over' ||
-        command.cmdType === 'img' ||
-        command.cmdType === 'files' ||
-        command.cmdType === 'window'
-      ) {
-        addPluginTarget(command, command.cmdType)
-      }
-    }
-
-    aliasTargetOptions.value = Array.from(targetMap.values()).sort((a, b) =>
-      a.label.localeCompare(b.label, 'zh-CN')
-    )
+    aliasTargetOptions.value = await loadCommandTargetOptions()
   } catch (err) {
     console.error('加载指令目标失败:', err)
   }
@@ -1099,8 +944,8 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
 </script>
 <template>
   <div class="h-full content-panel">
-    <Transition name="list-slide">
-      <div v-show="!showDetailPanel" class="scrollable-content">
+    <Transition name="command-editor-slide">
+      <div v-show="!showDetailPanel" class="scrollable-content" :inert="showDetailPanel">
         <!-- tab 切换区 -->
         <div class="tabs-container">
           <div class="tab-group">
@@ -1165,40 +1010,10 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                   title="编辑"
                   @click.stop="openEditAliasDialog(row)"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-                  </svg>
+                  <div class="i-z-settings font-size-14px" />
                 </button>
                 <button class="icon-btn delete-btn" title="删除" @click.stop="deleteAliasRow(row)">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <polyline points="3 6 5 6 21 6"></polyline>
-                    <path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
-                    ></path>
-                    <line x1="10" y1="11" x2="10" y2="17"></line>
-                    <line x1="14" y1="11" x2="14" y2="17"></line>
-                  </svg>
+                  <div class="i-z-trash font-size-14px" />
                 </button>
               </div>
             </div>
@@ -1230,7 +1045,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                   class="card shortcut-item"
                 >
                   <div class="shortcut-info">
-                    <div class="shortcut-key-display">{{ shortcut.shortcut }}</div>
+                    <div class="shortcut-key-display">{{ displayShortcut(shortcut.shortcut) }}</div>
                     <div class="shortcut-desc">{{ shortcut.target }}</div>
                   </div>
 
@@ -1241,20 +1056,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                       :disabled="isDeleting"
                       @click="handleEdit(shortcut)"
                     >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-                        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-                      </svg>
+                      <div class="i-z-settings font-size-14px" />
                     </button>
                     <button
                       class="icon-btn delete-btn"
@@ -1262,24 +1064,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                       :disabled="isDeleting"
                       @click="handleDelete(shortcut.id)"
                     >
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                      >
-                        <polyline points="3 6 5 6 21 6"></polyline>
-                        <path
-                          d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
-                        ></path>
-                        <line x1="10" y1="11" x2="10" y2="17"></line>
-                        <line x1="14" y1="11" x2="14" y2="17"></line>
-                      </svg>
+                      <div class="i-z-trash font-size-14px" />
                     </button>
                   </div>
                 </div>
@@ -1299,7 +1084,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                 class="card shortcut-item built-in"
               >
                 <div class="shortcut-info">
-                  <div class="shortcut-key-display">{{ shortcut.shortcut }}</div>
+                  <div class="shortcut-key-display">{{ displayShortcut(shortcut.shortcut) }}</div>
                   <div class="shortcut-desc">{{ shortcut.target }}</div>
                 </div>
                 <div class="shortcut-meta">
@@ -1331,7 +1116,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
               class="card shortcut-item"
             >
               <div class="shortcut-info">
-                <div class="shortcut-key-display">{{ shortcut.shortcut }}</div>
+                <div class="shortcut-key-display">{{ displayShortcut(shortcut.shortcut) }}</div>
                 <div class="shortcut-desc">{{ shortcut.target }}</div>
               </div>
 
@@ -1359,20 +1144,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                   :disabled="isDeleting"
                   @click="handleEdit(shortcut)"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
-                    <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
-                  </svg>
+                  <div class="i-z-settings font-size-14px" />
                 </button>
                 <button
                   class="icon-btn delete-btn"
@@ -1380,24 +1152,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
                   :disabled="isDeleting"
                   @click="handleDelete(shortcut.id)"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <polyline points="3 6 5 6 21 6"></polyline>
-                    <path
-                      d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
-                    ></path>
-                    <line x1="10" y1="11" x2="10" y2="17"></line>
-                    <line x1="14" y1="11" x2="14" y2="17"></line>
-                  </svg>
+                  <div class="i-z-trash font-size-14px" />
                 </button>
               </div>
             </div>
@@ -1412,7 +1167,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
       </div>
     </Transition>
 
-    <Transition name="slide">
+    <Transition name="command-editor-slide">
       <!-- 快捷键编辑面板 -->
       <ShortcutEditor
         v-if="showShortcutEditor"
@@ -1425,7 +1180,7 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
       />
     </Transition>
 
-    <Transition name="alias-slide" @after-enter="handleAliasDialogAfterEnter">
+    <Transition name="command-editor-slide" @after-enter="handleAliasDialogAfterEnter">
       <!-- alias 编辑面板 -->
       <AliasMappingDialog
         v-if="showAliasEditor"
@@ -1442,38 +1197,6 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
 </template>
 
 <style lang="less" scoped>
-.alias-slide-enter-active {
-  transition:
-    transform 0.2s ease-out,
-    opacity 0.15s ease;
-}
-
-.alias-slide-leave-active {
-  transition:
-    transform 0.2s ease-in,
-    opacity 0.15s ease;
-}
-
-.alias-slide-enter-from {
-  transform: translateX(100%);
-  opacity: 0;
-}
-
-.alias-slide-enter-to {
-  transform: translateX(0);
-  opacity: 1;
-}
-
-.alias-slide-leave-from {
-  transform: translateX(0);
-  opacity: 1;
-}
-
-.alias-slide-leave-to {
-  transform: translateX(100%);
-  opacity: 1;
-}
-
 .content-panel {
   position: relative;
   height: 100%;
@@ -1532,38 +1255,6 @@ useJumpFunction<ShortcutsSettingJumpFunction>(async (state) => {
   background: var(--active-bg);
   color: var(--primary-color);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-}
-
-.list-slide-enter-active {
-  transition:
-    transform 0.2s ease-out,
-    opacity 0.15s ease;
-}
-
-.list-slide-leave-active {
-  transition:
-    transform 0.2s ease-in,
-    opacity 0.15s ease;
-}
-
-.list-slide-enter-from {
-  transform: translateX(-100%);
-  opacity: 0;
-}
-
-.list-slide-enter-to {
-  transform: translateX(0);
-  opacity: 1;
-}
-
-.list-slide-leave-from {
-  transform: translateX(0);
-  opacity: 1;
-}
-
-.list-slide-leave-to {
-  transform: translateX(-100%);
-  opacity: 0;
 }
 
 .panel-header {

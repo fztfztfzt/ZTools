@@ -1,12 +1,13 @@
 import { clipboard, BrowserWindow } from 'electron'
 import { exec, execSync, ChildProcess } from 'child_process'
+import { setTimeout as delay } from 'node:timers/promises'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
-import { ScreenCapture, ScreenCaptureOptions } from './native'
-import windowManager from '../managers/windowManager'
+import { ScreenCapture, ScreenCaptureOptions, WindowManager as NativeWindowManager } from './native'
+import { hideMacPanelImmediately } from '../utils/hideMacPanel'
 
-// 截图方法windows
+// 原生截图（Windows/macOS：覆盖层选区 + 编辑态工具栏/标注/翻译）
 export const screenWindow = (
   cb: (image: string, bounds?: { x: number; y: number; width: number; height: number }) => void,
   options?: ScreenCaptureOptions
@@ -24,27 +25,6 @@ export const screenWindow = (
       cb && cb(image.isEmpty() ? '' : image.toDataURL(), bounds)
     } else {
       cb && cb('')
-    }
-  })
-}
-
-// 截图方法mac
-export const handleScreenShots = (
-  cb: (image: string, bounds?: { x: number; y: number; width: number; height: number }) => void
-): void => {
-  const tmpPath = path.join(os.tmpdir(), `screenshot_${Date.now()}.png`)
-  exec(`screencapture -i -r "${tmpPath}"`, () => {
-    if (fs.existsSync(tmpPath)) {
-      try {
-        const imageBuffer = fs.readFileSync(tmpPath)
-        const base64Image = `data:image/png;base64,${imageBuffer.toString('base64')}`
-        cb(base64Image)
-        fs.unlinkSync(tmpPath)
-      } catch {
-        cb('')
-      }
-    } else {
-      cb('')
     }
   })
 }
@@ -173,8 +153,44 @@ export const handleLinuxScreenShot = (cb: (image: string) => void): void => {
   }
 }
 
-export const primeScreenCaptureFrame = (): boolean => {
-  if (process.platform !== 'win32') {
+// 只据此判断预抓帧是否可用，不延迟截图。
+const MAC_SKIP_PRIME_AFTER_HIDE_MS = 250
+const macWindowHiddenAt = new WeakMap<BrowserWindow, number>()
+
+/**
+ * 记录宿主隐藏事件，覆盖失焦、插件主动隐藏和截图入口自身的 hide()。
+ * @param window 本次隐藏的主窗口。
+ * @returns 无返回值。
+ */
+export function recordMacWindowHide(window: BrowserWindow): void {
+  macWindowHiddenAt.set(window, performance.now())
+}
+
+/**
+ * 判断本次截图是否仍可能命中隐藏前的预抓帧。
+ * @param window 尚未销毁的主窗口。
+ * @returns 主窗口刚隐藏时返回 true。
+ */
+function wasMacWindowRecentlyHidden(window: BrowserWindow): boolean {
+  const hiddenAt = macWindowHiddenAt.get(window)
+  return hiddenAt !== undefined && performance.now() - hiddenAt < MAC_SKIP_PRIME_AFTER_HIDE_MS
+}
+
+/**
+ * 在快捷键触发时缓存桌面，跳过仍可能包含 macOS 主窗口的帧。
+ * @param mainWindow 当前主窗口，休眠时可能不存在。
+ * @returns 是否成功预抓取。
+ */
+export const primeScreenCaptureFrame = (mainWindow?: BrowserWindow): boolean => {
+  if (process.platform !== 'win32' && process.platform !== 'darwin') {
+    return false
+  }
+  if (
+    process.platform === 'darwin' &&
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    (mainWindow.isVisible() || wasMacWindowRecentlyHidden(mainWindow))
+  ) {
     return false
   }
 
@@ -186,43 +202,49 @@ export const primeScreenCaptureFrame = (): boolean => {
   }
 }
 
-export const screenCapture = (
+const WINDOWS_WINDOW_DISMISS_FALLBACK_MS = 225
+
+/**
+ * 隐藏主窗口并完成平台所需的合成同步后启动截图，结束后保持主窗口隐藏。
+ * @param mainWindow 截图前需要隐藏的主窗口，macOS 刚隐藏时也要重新取帧。
+ * @param options 原生截图选项（如 autoConfirm）。
+ * @returns 截图完成后的图像与选区，取消时图像为空串。
+ * @throws 隐藏窗口或启动原生截图失败时拒绝 Promise。
+ */
+export async function screenCapture(
   mainWindow?: BrowserWindow,
-  restoreShowWindow: boolean = true,
   options?: ScreenCaptureOptions
-): Promise<{ image: string; bounds?: { x: number; y: number; width: number; height: number } }> => {
+): Promise<{ image: string; bounds?: { x: number; y: number; width: number; height: number } }> {
+  const host = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined
+  const visibleWindow = host?.isVisible() ? host : undefined
+  const isWindows = process.platform === 'win32'
+  const isMac = process.platform === 'darwin'
+  const needsFreshFrame = !!visibleWindow || (isMac && !!host && wasMacWindowRecentlyHidden(host))
+
+  // macOS 在隐藏前清空内容和阴影，随后直接抓取桌面。
+  if (visibleWindow && isMac) {
+    hideMacPanelImmediately(visibleWindow)
+  } else if (visibleWindow) {
+    // Windows 只为截图触发的这次隐藏关闭过渡，再等待 DWM 提交隐藏后的画面。
+    const composed =
+      isWindows &&
+      NativeWindowManager.hideNativeWindowForScreenshot(visibleWindow.getNativeWindowHandle(), () =>
+        visibleWindow.hide()
+      )
+    if (!composed && !visibleWindow.isDestroyed() && visibleWindow.isVisible()) {
+      visibleWindow.hide()
+    }
+
+    // DWM 同步失败时回退到等待动画结束。
+    if (isWindows && !composed) await delay(WINDOWS_WINDOW_DISMISS_FALLBACK_MS)
+  }
+
+  const captureOptions = needsFreshFrame ? { ...options, usePrimedFrame: false } : options
   return new Promise((resolve) => {
-    // 隐藏主窗口
-    const wasVisible = mainWindow?.isVisible() || false
-    if (mainWindow && wasVisible) {
-      mainWindow.hide()
-    }
-
-    // 恢复窗口显示
-    const restoreWindow = (): void => {
-      if (mainWindow && wasVisible && restoreShowWindow) {
-        windowManager.showWindow()
-      }
-    }
-
-    // 接收到截图后的执行程序
-    if (process.platform === 'darwin') {
-      handleScreenShots((image, bounds) => {
-        restoreWindow()
-        resolve({ image, bounds })
-      })
-    } else if (process.platform === 'win32') {
-      // Windows 透传 autoConfirm 选项，false 时进入编辑态由用户标注后再出图
-      screenWindow((image, bounds) => {
-        restoreWindow()
-        resolve({ image, bounds })
-      }, options)
+    if (isWindows || isMac) {
+      screenWindow((image, bounds) => resolve({ image, bounds }), captureOptions)
     } else {
-      // Linux
-      handleLinuxScreenShot((image) => {
-        restoreWindow()
-        resolve({ image, bounds: undefined })
-      })
+      handleLinuxScreenShot((image) => resolve({ image, bounds: undefined }))
     }
   })
 }

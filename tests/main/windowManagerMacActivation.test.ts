@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { globalShortcut, screen } from 'electron'
 
 type MockHandler = (...args: any[]) => void
 
@@ -13,6 +14,8 @@ const mocks = vi.hoisted(() => {
   const globalInputOn = vi.fn()
   const globalInputAcquire = vi.fn()
   const globalInputRelease = vi.fn()
+  const nativeGetActiveWindow = vi.fn()
+  const pluginViewIsFocused = vi.fn(() => false)
   const latestWindow = { current: null as any }
 
   const createMockWindow = (): any => {
@@ -25,6 +28,7 @@ const mocks = vi.hoisted(() => {
       }
     }
 
+    const nativeHide = vi.fn()
     const win = {
       webContents: {
         setZoomFactor: vi.fn(),
@@ -34,18 +38,32 @@ const mocks = vi.hoisted(() => {
         }),
         focus: vi.fn(),
         send: vi.fn(),
+        sendInputEvent: vi.fn(),
+        isDestroyed: vi.fn(() => false),
         getURL: vi.fn(() => 'app://ztools')
       },
+      contentView: { children: [] },
       setVisibleOnAllWorkspaces: vi.fn(),
+      setParentWindow: vi.fn(),
+      getParentWindow: vi.fn(() => null),
+      getOpacity: vi.fn(() => 1),
+      setOpacity: vi.fn(),
+      hasShadow: vi.fn(() => true),
+      setHasShadow: vi.fn(),
       setAlwaysOnTop: vi.fn(),
+      setIgnoreMouseEvents: vi.fn(),
       setPosition: vi.fn(),
       getPosition: vi.fn(() => [100, 100]),
       getBounds: vi.fn(() => ({ x: 100, y: 100, width: 800, height: 600 })),
       isFocused: vi.fn(() => false),
       isVisible: vi.fn(() => false),
+      isDestroyed: vi.fn(() => false),
       show: vi.fn(() => emit('show')),
+      showInactive: vi.fn(() => emit('show')),
       emit,
-      hide: vi.fn(),
+      hide: nativeHide,
+      nativeHide,
+      destroy: vi.fn(),
       minimize: vi.fn(),
       blur: vi.fn(),
       focus: vi.fn(),
@@ -74,6 +92,8 @@ const mocks = vi.hoisted(() => {
     globalInputOn,
     globalInputAcquire,
     globalInputRelease,
+    nativeGetActiveWindow,
+    pluginViewIsFocused,
     latestWindow,
     createMockWindow
   }
@@ -93,7 +113,8 @@ vi.mock('electron', () => ({
     isHidden: mocks.appIsHidden,
     dock: {
       show: vi.fn(),
-      hide: vi.fn()
+      hide: vi.fn(),
+      isVisible: vi.fn(() => false)
     }
   },
   BrowserWindow: vi.fn(function BrowserWindowMock() {
@@ -114,11 +135,13 @@ vi.mock('electron', () => ({
     }))
   },
   screen: {
-    getCursorScreenPoint: vi.fn(() => ({ x: 300, y: 300 })),
-    getDisplayNearestPoint: vi.fn(() => ({
-      id: 1,
-      workArea: { x: 0, y: 0, width: 1440, height: 900 }
-    }))
+    // 光标固定在“副屏”（x<0），用于验证窗口/锚点的跨显示器同步
+    getCursorScreenPoint: vi.fn(() => ({ x: -600, y: 800 })),
+    getDisplayNearestPoint: vi.fn((point: { x: number; y: number }) =>
+      point.x < 0
+        ? { id: 2, workArea: { x: -1728, y: 254, width: 1728, height: 1117 } }
+        : { id: 1, workArea: { x: 0, y: 0, width: 1440, height: 900 } }
+    )
   },
   Tray: vi.fn(() => ({
     setToolTip: vi.fn(),
@@ -160,7 +183,8 @@ vi.mock('../../src/main/core/globalInputManager.js', () => ({
 
 vi.mock('../../src/main/core/native/index.js', () => ({
   WindowManager: {
-    activateWindow: vi.fn()
+    activateWindow: vi.fn(),
+    getActiveWindow: mocks.nativeGetActiveWindow
   }
 }))
 
@@ -184,15 +208,16 @@ vi.mock('../../src/main/core/superPanelManager', () => ({
 }))
 
 vi.mock('../../src/main/utils/windowUtils', () => ({
-  applyWindowMaterial: vi.fn(),
-  getDefaultWindowMaterial: vi.fn(() => 'none')
+  isWindows11: vi.fn(() => false)
 }))
 
 vi.mock('../../src/main/managers/pluginManager', () => ({
   default: {
+    onMainWindowVisibilityChanged: vi.fn(),
     getCurrentPluginPath: vi.fn(() => null),
     restoreCurrentPluginViewHeightOnWindowShow: vi.fn(),
-    isPluginViewFocused: vi.fn(() => false),
+    isPluginViewFocused: mocks.pluginViewIsFocused,
+    isCurrentPluginSubInputVisible: vi.fn(() => false),
     focusPluginView: vi.fn(),
     forceRepaintCurrentView: vi.fn(),
     hidePluginView: vi.fn(),
@@ -203,12 +228,15 @@ vi.mock('../../src/main/managers/pluginManager', () => ({
 
 describe('windowManager macOS activation', () => {
   beforeEach(() => {
+    vi.resetModules()
     vi.useFakeTimers()
     vi.clearAllMocks()
     mocks.dbGet.mockReturnValue(null)
     mocks.clipboardGetCurrentWindow.mockReturnValue(null)
     mocks.clipboardActivateApp.mockReturnValue(true)
     mocks.appIsHidden.mockReturnValue(false)
+    mocks.nativeGetActiveWindow.mockReturnValue(null)
+    mocks.pluginViewIsFocused.mockReturnValue(false)
     mocks.latestWindow.current = null
   })
 
@@ -222,26 +250,283 @@ describe('windowManager macOS activation', () => {
     windowManager.createWindow()
     windowManager.showWindow()
 
-    expect(mocks.latestWindow.current.show).toHaveBeenCalled()
-    expect(mocks.latestWindow.current.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
-      visibleOnFullScreen: true
+    const mainWindow = windowManager.getMainWindow()!
+    expect((mainWindow as any).show).toHaveBeenCalled()
+    expect((mainWindow as any).setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true
     })
-    expect(mocks.latestWindow.current.setVisibleOnAllWorkspaces).toHaveBeenCalledTimes(1)
-    expect(mocks.latestWindow.current.setAlwaysOnTop).toHaveBeenLastCalledWith(
-      true,
-      'modal-panel',
-      1
-    )
+    expect((mainWindow as any).setVisibleOnAllWorkspaces).toHaveBeenCalledTimes(1)
+    expect((mainWindow as any).setAlwaysOnTop).toHaveBeenLastCalledWith(true, 'modal-panel', 1)
     expect(mocks.appFocus).not.toHaveBeenCalled()
-    expect(mocks.latestWindow.current.focus).not.toHaveBeenCalled()
-
-    mocks.latestWindow.current.emit('blur')
-    expect(mocks.latestWindow.current.hide).not.toHaveBeenCalled()
-
-    vi.advanceTimersByTime(201)
-    mocks.latestWindow.current.emit('blur')
-    expect(mocks.latestWindow.current.hide).toHaveBeenCalledTimes(1)
+    expect((mainWindow as any).focus).not.toHaveBeenCalled()
   })
+
+  it.each([
+    { doubleTap: false, delay: 200 },
+    { doubleTap: true, delay: 350 }
+  ])(
+    'hides after a single blur during the $delay ms summon guard',
+    async ({ doubleTap, delay }) => {
+      const { default: windowManager } = await import('../../src/main/managers/windowManager')
+      windowManager.createWindow()
+      const mainWindow = mocks.latestWindow.current
+      windowManager.showWindow({ doubleTap })
+      mainWindow.isVisible.mockReturnValue(true)
+      mainWindow.nativeHide.mockClear()
+
+      mainWindow.emit('blur')
+      vi.advanceTimersByTime(delay - 1)
+      expect(mainWindow.nativeHide).not.toHaveBeenCalled()
+
+      vi.advanceTimersByTime(1)
+      expect(mainWindow.nativeHide).toHaveBeenCalledTimes(1)
+      expect(mocks.clipboardActivateApp).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['main window', 'plugin'])(
+    'keeps the panel open if the %s regains focus',
+    async (target) => {
+      const { default: windowManager } = await import('../../src/main/managers/windowManager')
+      windowManager.createWindow()
+      const mainWindow = mocks.latestWindow.current
+      windowManager.showWindow()
+      mainWindow.isVisible.mockReturnValue(true)
+      mainWindow.nativeHide.mockClear()
+
+      mainWindow.emit('blur')
+      mainWindow.isFocused.mockReturnValue(target === 'main window')
+      mocks.pluginViewIsFocused.mockReturnValue(target === 'plugin')
+      vi.advanceTimersByTime(200)
+
+      expect(mainWindow.nativeHide).not.toHaveBeenCalled()
+    }
+  )
+
+  it('discards the previous pending blur when summoning again', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    windowManager.showWindow()
+    mainWindow.isVisible.mockReturnValue(true)
+    mainWindow.nativeHide.mockClear()
+
+    mainWindow.emit('blur')
+    vi.advanceTimersByTime(50)
+    windowManager.showWindow()
+    vi.advanceTimersByTime(200)
+
+    expect(mainWindow.nativeHide).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'outside click without a blur', release: { x: 0, y: 0 }, delay: 50, hides: true },
+    {
+      name: 'outside click while a dialog is open',
+      release: { x: 0, y: 0 },
+      delay: 50,
+      hides: false,
+      dialog: true
+    },
+    {
+      name: 'drop inside before the guard expires',
+      release: { x: 150, y: 150 },
+      delay: 50,
+      hides: false
+    },
+    {
+      name: 'drop inside after the guard expires',
+      release: { x: 150, y: 150 },
+      delay: 250,
+      hides: false
+    }
+  ])('handles $name during a summon', async ({ release, delay, hides, dialog }) => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    const mouseDown = mocks.globalInputOn.mock.calls.find(([, event]) => event === 'mousedown')![2]
+    const mouseUp = mocks.globalInputOn.mock.calls.find(([, event]) => event === 'mouseup')![2]
+    windowManager.showWindow()
+    mainWindow.isVisible.mockReturnValue(true)
+    mainWindow.nativeHide.mockClear()
+
+    vi.mocked(screen.getCursorScreenPoint).mockReturnValueOnce({ x: 0, y: 0 })
+    mouseDown({ button: 1 })
+    if (dialog) windowManager.withBlurHideSuppressedSync(() => mainWindow.emit('blur'))
+    vi.advanceTimersByTime(delay)
+    expect(mainWindow.nativeHide).not.toHaveBeenCalled()
+
+    vi.mocked(screen.getCursorScreenPoint).mockReturnValueOnce(release)
+    mouseUp({ button: 1 })
+    expect(mainWindow.nativeHide).toHaveBeenCalledTimes(hides ? 1 : 0)
+    vi.advanceTimersByTime(200)
+    expect(mainWindow.nativeHide).toHaveBeenCalledTimes(hides ? 1 : 0)
+    expect(mocks.clipboardActivateApp).not.toHaveBeenCalled()
+  })
+
+  it('migrates into a fullscreen Space without activating the app', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    mocks.nativeGetActiveWindow.mockReturnValue({
+      app: 'Keynote',
+      pid: 4242,
+      isFullscreen: true,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900
+    })
+
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    windowManager.showWindow()
+
+    expect(mocks.appFocus).not.toHaveBeenCalled()
+    expect(mainWindow.setVisibleOnAllWorkspaces).toHaveBeenLastCalledWith(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true
+    })
+    expect(mainWindow.setVisibleOnAllWorkspaces).toHaveBeenCalledTimes(1)
+    expect(mainWindow.show).toHaveBeenCalled()
+    expect(mainWindow.focus).not.toHaveBeenCalled()
+    // 只在透明迁移期间挂到锚点，正式显示前恢复为独立窗口。
+    expect(mainWindow.setParentWindow).toHaveBeenCalledTimes(2)
+    expect(mainWindow.setParentWindow.mock.calls[0][0]).not.toBe(mainWindow)
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    expect(mainWindow.setOpacity.mock.calls).toEqual([[0], [1]])
+    expect(mainWindow.showInactive).toHaveBeenCalledTimes(1)
+    expect(mainWindow.nativeHide).toHaveBeenCalledTimes(1)
+    expect(
+      mainWindow.webContents.send.mock.calls.filter(
+        ([channel]: [string]) => channel === 'focus-search'
+      )
+    ).toHaveLength(1)
+    expect(mainWindow.setParentWindow.mock.invocationCallOrder[1]).toBeLessThan(
+      mainWindow.show.mock.invocationCallOrder[0]
+    )
+
+    // 锚点只参与本次迁移；下次呼出仍按主窗口的目标显示器重新创建。
+    const anchor = mainWindow.setParentWindow.mock.calls[0][0]
+    anchor.setPosition.mockClear()
+    mainWindow.setPosition.mockClear()
+    windowManager.showWindow()
+    vi.runOnlyPendingTimers()
+    expect(anchor.destroy).toHaveBeenCalledTimes(1)
+    expect(mainWindow.setPosition).toHaveBeenCalled()
+  })
+
+  it('keeps desktop summons independent after a fullscreen summon', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    windowManager.showWindow()
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    mainWindow.setParentWindow.mockClear()
+
+    mocks.nativeGetActiveWindow.mockReturnValue({ pid: 4242, isFullscreen: true })
+    windowManager.showWindow()
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    const firstAnchor = mainWindow.setParentWindow.mock.calls[0][0]
+
+    // 普通桌面同样登记 Space，正式显示时仍保持独立窗口。
+    mocks.nativeGetActiveWindow.mockReturnValue({ pid: 4242, isFullscreen: false })
+    mainWindow.setParentWindow.mockClear()
+    mainWindow.showInactive.mockClear()
+    mainWindow.show.mockClear()
+    windowManager.showWindow()
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    expect(mainWindow.showInactive).toHaveBeenCalledTimes(1)
+    expect(mainWindow.show).toHaveBeenCalledTimes(1)
+    vi.runOnlyPendingTimers()
+    expect(firstAnchor.destroy).toHaveBeenCalledTimes(1)
+
+    // 普通桌面和全屏都不会复用已销毁锚点。
+    windowManager.showWindow()
+    expect(firstAnchor.destroy).toHaveBeenCalledTimes(1)
+    mocks.nativeGetActiveWindow.mockReturnValue({ pid: 4242, isFullscreen: true })
+    windowManager.showWindow()
+    const nextAnchor = mainWindow.setParentWindow.mock.calls.at(-2)[0]
+    expect(nextAnchor).not.toBe(firstAnchor)
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    vi.runOnlyPendingTimers()
+    expect(nextAnchor.destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('restores the window and shows it on the same summon if migration fails', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    mainWindow.getOpacity.mockReturnValue(0.8)
+    mainWindow.showInactive.mockImplementationOnce(() => {
+      throw new Error('Space migration failed')
+    })
+    mocks.nativeGetActiveWindow.mockReturnValue({ pid: 4242, isFullscreen: true })
+
+    windowManager.showWindow()
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    expect(mainWindow.setOpacity).toHaveBeenLastCalledWith(0.8)
+    expect(mainWindow.show).toHaveBeenCalledTimes(1)
+    expect(mainWindow.webContents.send).toHaveBeenCalledWith('focus-search', null)
+  })
+
+  it('keeps the non-activating panel when the foreground app is not fullscreen', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    mocks.nativeGetActiveWindow.mockReturnValue({
+      app: 'Finder',
+      pid: 4242,
+      isFullscreen: false,
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900
+    })
+
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    windowManager.showWindow()
+
+    expect(mocks.appFocus).not.toHaveBeenCalled()
+    expect(mainWindow.focus).not.toHaveBeenCalled()
+    expect(mainWindow.setVisibleOnAllWorkspaces).toHaveBeenCalledTimes(1)
+    expect(mainWindow.setAlwaysOnTop).toHaveBeenLastCalledWith(true, 'modal-panel', 1)
+    expect(mainWindow.show).toHaveBeenCalled()
+  })
+
+  it('hides a visible unfocused main window when explicitly toggled', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+    mainWindow.isVisible.mockReturnValue(true)
+    windowManager.setPreviousActiveWindow({ app: 'Previously Focused App' } as any)
+
+    windowManager.toggleWindowVisibility()
+
+    expect(mainWindow.nativeHide).toHaveBeenCalledTimes(1)
+    expect(mainWindow.setOpacity).not.toHaveBeenCalled()
+    expect(mainWindow.setHasShadow).not.toHaveBeenCalled()
+    expect(mainWindow.webContents.sendInputEvent).toHaveBeenCalledExactlyOnceWith({
+      type: 'mouseLeave',
+      x: -1,
+      y: -1
+    })
+    expect(mainWindow.webContents.sendInputEvent).toHaveBeenCalledBefore(mainWindow.nativeHide)
+    expect(mainWindow.show).not.toHaveBeenCalled()
+    expect(mocks.clipboardActivateApp).not.toHaveBeenCalled()
+  })
+
+  it('preserves the native hide transition for a normal dismissal', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const panel = mocks.latestWindow.current
+    panel.isVisible.mockReturnValue(true)
+
+    windowManager.hideWindow()
+
+    expect(panel.nativeHide).toHaveBeenCalledOnce()
+    expect(panel.setOpacity).not.toHaveBeenCalled()
+    expect(panel.setHasShadow).not.toHaveBeenCalled()
+  })
+
   it('does not restore focus when a hidden main window receives a hide request', async () => {
     const { default: windowManager } = await import('../../src/main/managers/windowManager')
 
@@ -258,6 +543,41 @@ describe('windowManager macOS activation', () => {
     expect(mocks.clipboardActivateApp).not.toHaveBeenCalled()
   })
 
+  it('migrates to the current Space even when native fullscreen information is missing', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    // AX 信息缺失时仍可能位于全屏 Space，不能将迁移绑定到 isFullscreen。
+    mocks.nativeGetActiveWindow.mockReturnValue({ app: 'Warp.app', pid: 4242 })
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+
+    windowManager.showWindow()
+
+    expect(mainWindow.setParentWindow.mock.calls[0]?.[0]).toBeDefined()
+    expect(mainWindow.setParentWindow).toHaveBeenLastCalledWith(null)
+    expect(mainWindow.show).toHaveBeenCalledTimes(1)
+    expect(mocks.appFocus).not.toHaveBeenCalled()
+  })
+
+  it('uses a fresh anchor on each desktop summon and releases it after migration', async () => {
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.createWindow()
+    const mainWindow = mocks.latestWindow.current
+
+    windowManager.showWindow()
+    const firstAnchor = mainWindow.setParentWindow.mock.calls[0]?.[0]
+    expect(firstAnchor).toBeDefined()
+    expect(firstAnchor.destroy).not.toHaveBeenCalled()
+
+    // 连续呼出也不会复用仍等待原生动画结束的锚点。
+    windowManager.showWindow()
+    const nextAnchor = mainWindow.setParentWindow.mock.calls[2]?.[0]
+    expect(nextAnchor).toBeDefined()
+    expect(nextAnchor).not.toBe(firstAnchor)
+    vi.runOnlyPendingTimers()
+    expect(firstAnchor.destroy).toHaveBeenCalledTimes(1)
+    expect(nextAnchor.destroy).toHaveBeenCalledTimes(1)
+  })
+
   it('captures the current active window and clears stale state when capture fails', async () => {
     const { default: windowManager } = await import('../../src/main/managers/windowManager')
     const currentWindow = {
@@ -271,5 +591,67 @@ describe('windowManager macOS activation', () => {
     expect(windowManager.getPreviousActiveWindow()).toEqual(currentWindow)
     expect(windowManager.captureCurrentActiveWindow()).toBeNull()
     expect(windowManager.getPreviousActiveWindow()).toBeNull()
+  })
+})
+
+/**
+ * 快捷键注册失败原因的平台差异。
+ *
+ * 只有在「Linux + 主动选择原生 Wayland」时才给出 Wayland 专属说明；
+ * macOS/Windows 必须保持完全原有行为（getShortcutRegistrationError 为 null，
+ * 设置页回落为「快捷键已被占用」），否则就是移植改动泄漏到了其它平台。
+ */
+describe('快捷键注册失败原因的平台隔离', () => {
+  const realPlatform = process.platform
+  const setPlatform = (value: string): void => {
+    Object.defineProperty(process, 'platform', { value, configurable: true })
+  }
+
+  beforeEach(async () => {
+    // windowManager 是单例，失败原因字段会跨用例残留：先做一次成功注册把它清成 null
+    vi.mocked(globalShortcut.register).mockReturnValue(true)
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.registerShortcut('Ctrl+Alt+P')
+  })
+
+  afterEach(() => {
+    setPlatform(realPlatform)
+    delete process.env.ZTOOLS_NATIVE_WAYLAND
+    delete process.env.XDG_SESSION_TYPE
+  })
+
+  it.each(['darwin', 'win32'])('%s 下不设置失败原因（保持原有提示）', async (platformName) => {
+    setPlatform(platformName)
+    process.env.XDG_SESSION_TYPE = 'wayland'
+    process.env.ZTOOLS_NATIVE_WAYLAND = '1'
+    vi.mocked(globalShortcut.register).mockReturnValue(false)
+
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.registerShortcut('Ctrl+Alt+Q')
+
+    expect(windowManager.getShortcutRegistrationError()).toBeNull()
+  })
+
+  it('Linux + 原生 Wayland 下给出可操作的原因', async () => {
+    setPlatform('linux')
+    process.env.XDG_SESSION_TYPE = 'wayland'
+    process.env.ZTOOLS_NATIVE_WAYLAND = '1'
+    vi.mocked(globalShortcut.register).mockReturnValue(false)
+
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.registerShortcut('Ctrl+Alt+Q')
+
+    expect(windowManager.getShortcutRegistrationError()).toContain('Wayland')
+  })
+
+  it('Linux 但未选择原生 Wayland 时同样不设置（回落原有提示）', async () => {
+    setPlatform('linux')
+    process.env.XDG_SESSION_TYPE = 'wayland'
+    vi.mocked(globalShortcut.register).mockReturnValue(false)
+
+    const { default: windowManager } = await import('../../src/main/managers/windowManager')
+    windowManager.registerShortcut('Ctrl+Alt+Q')
+
+    expect(windowManager.getShortcutRegistrationError()).toBeNull()
   })
 })

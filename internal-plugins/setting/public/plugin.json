@@ -24,6 +24,12 @@
       "cmds": ["快捷键"]
     },
     {
+      "code": "ui.router?router=ScheduledTasks",
+      "explain": "定时任务",
+      "icon": "logo.png",
+      "cmds": ["定时任务"]
+    },
+    {
       "code": "ui.router?router=Plugins",
       "explain": "已安装插件",
       "icon": "logo.png",
@@ -94,7 +100,6 @@
         {
           "type": "files",
           "label": "添加到本地启动",
-          "fileType": "all",
           "maxLength": 99
         }
       ]
@@ -107,7 +112,6 @@
         {
           "type": "files",
           "label": "固定到搜索框",
-          "fileType": "all",
           "maxLength": 99
         }
       ]

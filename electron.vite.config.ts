@@ -6,6 +6,12 @@ import { resolve } from 'path'
 
 const packageJson = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8'))
 const targetElectronVersion = packageJson.devDependencies.electron
+const officialSyncServerUrl =
+  process.env.ZTOOLS_OFFICIAL_SYNC_SERVER_URL?.trim() || 'https://z-tools.top'
+
+const sharedDefines = {
+  __ZTOOLS_OFFICIAL_SYNC_SERVER_URL__: JSON.stringify(officialSyncServerUrl)
+}
 
 function getPlatformUpdaterEntry(): string {
   const targetPlatform = process.env.ZTOOLS_TARGET_PLATFORM || process.platform
@@ -19,7 +25,8 @@ function getPlatformUpdaterEntry(): string {
 export default defineConfig({
   main: {
     define: {
-      __ZTOOLS_TARGET_ELECTRON_VERSION__: JSON.stringify(targetElectronVersion)
+      __ZTOOLS_TARGET_ELECTRON_VERSION__: JSON.stringify(targetElectronVersion),
+      ...sharedDefines
     },
     resolve: {
       alias: {
@@ -27,7 +34,8 @@ export default defineConfig({
         '@platform-updater': getPlatformUpdaterEntry()
       }
     },
-    plugins: [externalizeDepsPlugin()],
+    // Bundle ESM-only uuid for the CommonJS main process on Electron's Node 22.9.
+    plugins: [externalizeDepsPlugin({ exclude: ['uuid'] })],
     build: {
       rollupOptions: {
         input: {
@@ -37,14 +45,25 @@ export default defineConfig({
     }
   },
   preload: {
+    define: sharedDefines,
     resolve: {
       alias: {
         '@shared': resolve(__dirname, 'src/shared')
       }
     },
-    plugins: [externalizeDepsPlugin()]
+    plugins: [externalizeDepsPlugin()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve(__dirname, 'src/preload/index.ts'),
+          'scheduled-task-request': resolve(__dirname, 'src/preload/scheduled-task-request.ts'),
+          'wechat-payment': resolve(__dirname, 'src/preload/wechat-payment.ts')
+        }
+      }
+    }
   },
   renderer: {
+    define: sharedDefines,
     resolve: {
       alias: {
         '@renderer': resolve('src/renderer/src'),

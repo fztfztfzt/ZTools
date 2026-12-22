@@ -43,7 +43,10 @@ jobs:
             prerelease="${INPUT_PRERELEASE:-true}"
           else
             version="${GITHUB_REF_NAME#v}"
-            prerelease="false"
+            case "$version" in
+              *-*) prerelease="true" ;;
+              *) prerelease="false" ;;
+            esac
           fi
 
           if [ -z "$version" ]; then
@@ -66,7 +69,12 @@ jobs:
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 10.33.0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -75,14 +83,25 @@ jobs:
           cache: pnpm
 
       - name: Install setting-plugin dependencies
-        shell: bash
-        run: pnpm --dir internal-plugins/setting install --frozen-lockfile
+        working-directory: internal-plugins/setting
+        # 设置插件使用独立锁文件，避免根 workspace 将安装重定向到主项目。
+        run: pnpm install --frozen-lockfile --ignore-workspace
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build Windows installer and archive
         run: pnpm run build:win
+
+      - name: Verify release packages
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'dist/*-win-x64-setup.exe' -PathType Leaf)) {
+            throw 'Windows x64 installer is missing'
+          }
+          if (-not (Test-Path 'dist/*-win-x64.zip' -PathType Leaf)) {
+            throw 'Windows x64 portable package is missing'
+          }
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
