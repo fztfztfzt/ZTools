@@ -43,10 +43,7 @@ jobs:
             prerelease="${INPUT_PRERELEASE:-true}"
           else
             version="${GITHUB_REF_NAME#v}"
-            case "$version" in
-              *-*) prerelease="true" ;;
-              *) prerelease="false" ;;
-            esac
+            prerelease="false"
           fi
 
           if [ -z "$version" ]; then
